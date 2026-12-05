@@ -8,6 +8,10 @@
 
 // Playback-instance identifier used by initialization and subsequent logs.
 - (instancetype)initWithLayer:(CAMetalLayer *)layer logId:(unsigned)logId;
+- (instancetype)initWithLayer:(CAMetalLayer *)layer
+                        logId:(unsigned)logId
+                   initialEDR:(CGFloat)currentEDR
+                 potentialEDR:(CGFloat)potentialEDR;
 
 // Immutable owning playback instance; zero means unassigned.
 @property (nonatomic, readonly) unsigned spLogId;

@@ -23,8 +23,8 @@ settings:
     CLANG_CXX_LIBRARY: libc++
     CLANG_ENABLE_OBJC_ARC: YES
     # Motion+ is part of every public channel; runtime capability still gates it.
-    GCC_PREPROCESSOR_DEFINITIONS: "$(inherited) SP_ENHANCE=1"
-    SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) SP_ENHANCE"
+    GCC_PREPROCESSOR_DEFINITIONS: "$(inherited) SP_ENHANCE=1 SP_SUBTITLES=1 SP_THUMBNAILER=1"
+    SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) SP_ENHANCE SP_SUBTITLES SP_THUMBNAILER"
     MACOSX_DEPLOYMENT_TARGET: "14.0"
     ARCHS: arm64
     MARKETING_VERSION: "0.7.0"
@@ -37,7 +37,9 @@ settings:
       - $(KHUA_REPO_ROOT)/BuildGenerated
       - $(KHUA_REPO_ROOT)/Modules/MediaCore/Core
       - $(KHUA_REPO_ROOT)/Modules/MediaCore/Bridge
+      - $(KHUA_REPO_ROOT)/Modules/MediaCore/Audio
       - $(KHUA_REPO_ROOT)/Modules/VideoEnhancement
+      - $(KHUA_REPO_ROOT)/Platform/macOS/Rendering
       - $(KHUA_REPO_ROOT)/ThirdParty/ffmpeg-min/include
       - $(KHUA_REPO_ROOT)/ThirdParty/dav1d-min/include
       - $(KHUA_REPO_ROOT)/ThirdParty/subtitles-min/include
@@ -67,8 +69,8 @@ settings:
       DEVELOPMENT_TEAM: $(KHUA_DEVELOPMENT_TEAM)
       ENABLE_APP_SANDBOX: YES
       ENABLE_HARDENED_RUNTIME: YES
-      SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) SP_ENHANCE SP_APP_STORE"
-      GCC_PREPROCESSOR_DEFINITIONS: "$(inherited) SP_ENHANCE=1 SP_APP_STORE=1"
+      SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) SP_ENHANCE SP_SUBTITLES SP_THUMBNAILER SP_APP_STORE"
+      GCC_PREPROCESSOR_DEFINITIONS: "$(inherited) SP_ENHANCE=1 SP_SUBTITLES=1 SP_THUMBNAILER=1 SP_APP_STORE=1"
       LLVM_LTO: YES_THIN
       SWIFT_COMPILATION_MODE: wholemodule
       DEAD_CODE_STRIPPING: YES
@@ -305,6 +307,8 @@ targets:
     sources:
       - path: ../../Modules/MediaCore/Core
       - path: ../../Modules/MediaCore/Bridge
+      - path: ../../Modules/MediaCore/Audio
+      - path: ../../Modules/MediaCore/Rendering
       - path: ../../Modules/VideoEnhancement
         excludes:
           - Shaders

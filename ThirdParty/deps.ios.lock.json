@@ -1,0 +1,17 @@
+{
+  "schema": 1,
+  "target": {
+    "arch": "arm64",
+    "ios_min": "27.0",
+    "source_date_epoch": 1767225600
+  },
+  "dependencies": {
+    "libsmb2": {
+      "version": "6.2",
+      "url": "https://github.com/sahlberg/libsmb2/archive/refs/tags/libsmb2-6.2.tar.gz",
+      "archive": "libsmb2-6.2.tar.gz",
+      "source_dir": "libsmb2-libsmb2-6.2",
+      "sha256": "8e1f9efc6b2e0f6546f0fe121ac0ddf4fc2f0908ae5a6bd1f185be7c9e0bcbb3"
+    }
+  }
+}

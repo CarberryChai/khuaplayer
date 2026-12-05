@@ -1794,7 +1794,7 @@ static void decoderOutputCallback(void *refCon, void *sourceFrameRefCon, OSStatu
     if (!formatDesc_) return -2;
     [self applyColorExtensionsWithParameters:par];
 
-    if (__builtin_available(macOS 11.0, *)) {
+    if (__builtin_available(macOS 11.0, iOS 26.2, *)) {
         VTRegisterSupplementalVideoDecoderIfAvailable(codecType);
     }
     NSDictionary *decoderSpec = @{
@@ -1808,6 +1808,9 @@ static void decoderOutputCallback(void *refCon, void *sourceFrameRefCon, OSStatu
             @(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange),
         ],
         (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey : @{},
+#if TARGET_OS_IPHONE
+        (__bridge NSString *)kCVPixelBufferMetalCompatibilityKey : @YES,
+#endif
     } mutableCopy];
 
     if (self.outputWidthHint > 0 && self.outputHeightHint > 0) {
@@ -1877,7 +1880,11 @@ static void decoderOutputCallback(void *refCon, void *sourceFrameRefCon, OSStatu
         _isHardwareDecoding = (hw == kCFBooleanTrue);
         if (hw) CFRelease(hw);
     } else {
+#if TARGET_OS_SIMULATOR
+        _isHardwareDecoding = NO;
+#else
         _isHardwareDecoding = YES;
+#endif
     }
     return 0;
 }

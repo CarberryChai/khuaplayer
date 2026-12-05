@@ -1,10 +1,6 @@
 # Repository layout
 
-Khua separates product-specific source from media and subtitle code and from
-platform implementations. These directories describe source ownership, not
-independent frameworks or Swift packages. Only the Mac product currently
-builds; the layout prepares for a future iPhone and iPad product without
-claiming iOS support.
+Khua separates product-specific source from shared media engines, networking modules, and platform implementations.
 
 ```text
 Apps/
@@ -19,20 +15,34 @@ Apps/
     QuickLook/            Finder preview extension and its configuration
     CaptionsHost/         Mac subtitle tasks, presentation, and download adapters
     CaptionsUI/           Lazily loaded SwiftUI language-download host
-  Mobile/                 Planned iPhone and iPad product; README only
+  Mobile/
+    project.yml           iOS XcodeGen project definition (KhuaMobile + KhuaMobileMediaCore)
+    Scripts/build.sh      iOS simulator, unsigned device, and unit-test build entry point
+    Info.plist            iOS metadata, File Sharing, Background Audio, Bonjour & UTTypes
+    UI/                   SwiftUI library, server browser, direct URL, and touch player views
+    Storage/              Local Documents library, saved servers, and Keychain credentials
+    Tests/                iOS unit tests (WebDAV XML parsing, stores, SPMediaSource)
+    Resources/            iOS asset catalog and bundled LGPL-2.1 license notice for libsmb2
+    Support/              iOS Swift/ObjC bridging header
 Modules/
   MediaCore/
-    Core/                 Container, queue, and playback helpers
-    Bridge/               Media interfaces and Objective-C++ implementations
+    Core/                 Demuxer, MediaByteSource abstraction, queue, and resilience helpers
+    Bridge/               Media interfaces, SPMediaSource, decoders, and SPPlayerCore
+    Audio/                Shared lock-free SPAudioRingCore DSP/ring/clock core
+    Rendering/            Shared Metal renderer (macOS & iOS)
     Shaders/              Playback shaders
-  Captions/               Subtitle models, formats, scheduling, and transcription
-  VideoEnhancement/       Motion+ planning, frame generation, and lazy Metal kernels
+  NetworkIO/              Chunked range cache, HTTP/WebDAV & SMB2 byte sources, LAN discovery
+  Captions/               Subtitle models, formats, scheduling, and transcription (macOS only)
+  VideoEnhancement/       Motion+ planning, frame generation, and lazy Metal kernels (macOS only)
 Platform/
   macOS/
-    Audio/                Mac audio-output implementation
-    Rendering/            Mac Metal-rendering implementation
-Scripts/                  Repository tools, dependency recipes, and release tools
-ThirdParty/               Dependency lock, licenses, and ignored macOS artifacts
+    Audio/                Mac CoreAudio HAL output adapter
+    Rendering/            Mac NSScreen / AppKit display environment
+  iOS/
+    Audio/                iOS AVAudioSession + RemoteIO output adapter
+    Rendering/            iOS UIScreen / CADisplayLink display environment
+Scripts/                  Repository tools, Mac & iOS dependency recipes, and release tools
+ThirdParty/               Dependency locks (deps.lock.json, deps.ios.lock.json), licenses, artifacts
 Design/                   Editable app-icon source and static exports
 ```
 
@@ -41,48 +51,24 @@ Design/                   Editable app-icon source and static exports
 Run these commands from the repository root:
 
 ```bash
+# macOS
 ./Apps/Mac/Scripts/build.sh Debug
 ./Apps/Mac/Scripts/build.sh Release
 ./Scripts/run.sh
 python3 Scripts/l10n.py check --full
+
+# iOS (iOS 27.0+ / arm64)
+./Scripts/build_ios_deps.sh
+./Apps/Mobile/Scripts/build.sh simulator
+./Apps/Mobile/Scripts/build.sh device
+./Apps/Mobile/Scripts/build.sh test
 ```
 
-The root `Scripts/build.sh` is an `exec` compatibility wrapper. It preserves
-arguments, environment settings, and the product build's exit status. Existing
-commands that use that entry point remain valid.
+The root `Scripts/build.sh` is an `exec` compatibility wrapper for the Mac build. Edit `Apps/Mac/project.yml` (and `project.sparkle.yml`) for Mac changes, and `Apps/Mobile/project.yml` for iOS changes; generated `.xcodeproj` directories are ignored and should not be edited directly.
 
-Edit `Apps/Mac/project.yml` and its adjacent Sparkle include for Mac project
-changes. The build generates `Apps/Mac/KhuaPlayer.xcodeproj`; it is ignored and
-must not be edited as the source of truth. Running `xcodegen` without an
-explicit project definition from the repository root is no longer sufficient.
-Use the build entry point so that dependency and distribution configuration
-are prepared together.
+Mac build products live under `.build/` and deploy release builds to root `Khua.app`. iOS build products live under `.build-ios/` (ignored by Git). Signing, archive, App Store smoke checks, notarization, and DMG tools remain in `Scripts/`; see [RELEASING.md](RELEASING.md).
 
-Build products remain under the repository-root `.build` directory. Release
-builds also deploy `Khua.app` to the repository root; Debug builds do not
-replace it. Neither location is tracked by Git. Signing, archive, App Store
-smoke checks, notarization, and DMG tools remain in `Scripts/`; their output
-locations and distribution channels are described in [RELEASING.md](RELEASING.md).
+## Compilation boundaries
 
-## Current compilation boundaries
-
-The `KhuaPlayer` app compiles `Apps/Mac/UI`, `Apps/Mac/CaptionsHost`, and
-`Modules/Captions`. `KhuaPlayerMediaCore` still combines `Modules/MediaCore`
-with `Modules/VideoEnhancement` and the implementations under `Platform/macOS`
-in one framework. Quick Look
-uses that same media framework. `KhuaPlayerCaptionsUI` remains a separate,
-lazily loaded Mac framework; it is distinct from `CaptionsHost`.
-
-Motion+ uses a separately compiled `FrameBudget.metallib` in the media framework.
-It is loaded on demand, not by the normal renderer while Motion+ is off.
-
-Moving a source file into `Modules` does not remove its current dependencies.
-The playback host still uses AppKit, rendering still depends on Mac displays,
-audio still uses desktop device APIs, and subtitle services still depend on
-their app host. Mobile work must adapt those interfaces, file access, resource
-lookup, and task lifecycles before reusing them in a shipping product.
-
-Third-party recipes currently produce macOS libraries only. iOS device and
-simulator artifacts will need separate SDK-specific builds. No iOS target,
-bundle identifier, signing setup, or purchase integration is supplied by this
-directory layout. See [Apps/Mobile/README.md](Apps/Mobile/README.md) for scope.
+- **macOS (`KhuaPlayer` + `KhuaPlayerMediaCore` + `KhuaPlayerCaptionsUI` + `KhuaPlayerQuickLook`)**: compiles with `SP_ENHANCE=1 SP_SUBTITLES=1 SP_THUMBNAILER=1`, linking `Platform/macOS`, `Modules/VideoEnhancement`, `Modules/Captions`, and macOS `ThirdParty/*-min` static libs + `libass`.
+- **iOS (`KhuaMobile` + `KhuaMobileMediaCore`)**: compiles with `SP_ENHANCE=0 SP_SUBTITLES=0 SP_THUMBNAILER=0 SP_NETWORK_IO=1`, linking `Platform/iOS`, `Modules/MediaCore`, `Modules/NetworkIO`, and `ThirdParty/ios/Frameworks/{FFmpeg,LibSMB2}.xcframework`. Subtitles, Motion+, PiP, and timeline thumbnails are excluded on iOS.

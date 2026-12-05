@@ -7,7 +7,7 @@ import sys
 
 MANAGED = (
     'Modules/VideoEnhancement',
-    'Modules/MediaCore/Bridge', 'Modules/MediaCore/Core', 'Modules/MediaCore/Shaders',
+    'Modules/MediaCore/Audio', 'Modules/MediaCore/Bridge', 'Modules/MediaCore/Core', 'Modules/MediaCore/Rendering', 'Modules/MediaCore/Shaders',
     'Modules/Captions', 'Platform/macOS/Audio', 'Platform/macOS/Rendering',
     'Apps/Mac/UI', 'Apps/Mac/CaptionsHost', 'Apps/Mac/CaptionsUI',
     'Apps/Mac/QuickLook/Preview', 'Apps/Mac/Support/KhuaPlayer-Bridging-Header.h',

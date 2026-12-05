@@ -1,13 +1,31 @@
 #import "SPPlayerCore.h"
+#import "SPMediaSourceInternal.h"
+#include <TargetConditionals.h>
+#import <CoreImage/CoreImage.h>
+#import <ImageIO/ImageIO.h>
+#if TARGET_OS_OSX
+#import "SPMacDisplayEnvironment.h"
+#endif
+#ifndef SP_ENHANCE
+#define SP_ENHANCE 0
+#endif
+#ifndef SP_SUBTITLES
+#define SP_SUBTITLES 1
+#endif
+#ifndef SP_THUMBNAILER
+#define SP_THUMBNAILER 1
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>
 #import "SPMetalRenderer.h"
+#if SP_ENHANCE
 #import "SPFrameBudgetGenerator.h"
-#include "SPVideoFrameQueueSizing.hpp"
-#include "SPFrameSelectionPolicy.hpp"
 #include "SPInterpolationRoutingPolicy.hpp"
 #include "SPMotionFrameCompatibility.hpp"
+#endif
+#include "SPVideoFrameQueueSizing.hpp"
+#include "SPFrameSelectionPolicy.hpp"
 #include "SPPlayerSessionPolicy.hpp"
 #include "SPPacketDataSnapshot.hpp"
 #import "SPVideoDecoding.h"
@@ -25,8 +43,12 @@ static BOOL spPlanarOutputEnabled(void) {
 }
 #import "SPAudioDecoder.h"
 #import "SPAudioOutput.h"
+#if SP_SUBTITLES
 #import "SPSubtitleRenderer.h"
+#endif
+#if SP_THUMBNAILER
 #import "SPTimelineThumbnailer.h"
+#endif
 #import "Demuxer.hpp"
 #include "SPSourceGrowthPolicy.hpp"
 #include "SPContentCoverage.hpp"
@@ -574,7 +596,7 @@ static bool spFlacNativeMd5Wanted(const AVCodecParameters *par, spresil::FlacStr
     int64_t _dbgPosJumpLastGen;
 
     dispatch_source_t _uiSeekTimer;
-    NSView *_view;
+    id<SPDisplayEnvironment> _display;
     BOOL _previewMode;
     CAMetalLayer *_layer;
     SPMetalRenderer *_renderer;
@@ -586,7 +608,9 @@ static bool spFlacNativeMd5Wanted(const AVCodecParameters *par, spresil::FlacStr
     int _audioStreamIndex;
     int _subtitleStreamIndex;
     BOOL _subtitleActive;
+#if SP_SUBTITLES
     SPSubtitleRenderer *_subtitleRenderer;
+#endif
     BOOL _subtitleIsSRT;
     BOOL _subtitleIsMovText;
     BOOL _subtitleIsVTT;
@@ -740,7 +764,9 @@ static bool spFlacNativeMd5Wanted(const AVCodecParameters *par, spresil::FlacStr
     std::mutex _interpolationStatusMtx;
     NSString *_frameInterpolationStatusValue;
 
+#if SP_ENHANCE
     SPFrameBudgetGenerator *_generator;
+#endif
     int64_t _audioPacketDurationUs;
     BOOL _reinjectingReturnedFrames;
     std::atomic<uint64_t> _lateDropCounter;
@@ -975,7 +1001,9 @@ static bool spFlacNativeMd5Wanted(const AVCodecParameters *par, spresil::FlacStr
     // queues that can be rebuilt during media replacement. Presentation starvation
     // is the idle signal because bursty audio muxing can keep the video queue level
     // low even while playback has sufficient supply.
+#if SP_THUMBNAILER
     SPTimelineThumbnailer *_thumbnailer;
+#endif
 
     std::atomic<int64_t> _presentStarveWallUs;
 
@@ -1000,6 +1028,7 @@ static bool spFlacNativeMd5Wanted(const AVCodecParameters *par, spresil::FlacStr
 
     std::atomic<int64_t> _rendererConfiguredOpenGeneration;
     NSString *_currentFilePath;
+    SPMediaSource *_activeMediaSource;
     std::atomic<bool> _firstFramePending;
 
     std::atomic<bool> _speculativeFirstFrameRevoked;
@@ -1233,11 +1262,20 @@ static BOOL spProbeStreamEmitsBFrames(NSString *path) {
     });
 }
 
+#if TARGET_OS_OSX
 - (instancetype)initWithView:(NSView *)view {
     return [self initWithView:view previewMode:NO];
 }
 
 - (instancetype)initWithView:(NSView *)view previewMode:(BOOL)previewMode {
+    SPMacDisplayEnvironment *display = [[SPMacDisplayEnvironment alloc] initWithView:view];
+    return [self initWithMetalLayer:(CAMetalLayer *)view.layer display:display previewMode:previewMode];
+}
+#endif
+
+- (instancetype)initWithMetalLayer:(CAMetalLayer *)layer
+                           display:(id<SPDisplayEnvironment>)display
+                       previewMode:(BOOL)previewMode {
     self = [super init];
     if (self) {
         _previewMode = previewMode;
@@ -1248,9 +1286,12 @@ static BOOL spProbeStreamEmitsBFrames(NSString *path) {
         _dbgFirstPktPts = -1;
         _dbgPosJumpLastPos = -1;
         _dbgPosJumpLastGen = -1;
-        _view = view;
-        _layer = (CAMetalLayer *)view.layer;
-        _renderer = [[SPMetalRenderer alloc] initWithLayer:_layer logId:_spLogId];
+        _display = display;
+        _layer = layer;
+        _renderer = [[SPMetalRenderer alloc] initWithLayer:_layer
+                                                     logId:_spLogId
+                                                initialEDR:display.currentEDRHeadroom
+                                              potentialEDR:display.potentialEDRHeadroom];
         _decoder = nil;
         _demuxer = std::make_unique<Demuxer>();
 
@@ -1381,8 +1422,8 @@ static BOOL spProbeStreamEmitsBFrames(NSString *path) {
         _interpolationDecodedResolutionLimited.store(false);
         _displayMaximumFPS.store(60.0);
         _interpolationPolicyStatusCode.store(-1);
+#if SP_ENHANCE
         {
-
             sp::SPFrameGeneratorLiveState live;
             live.generation = &_generation;
             live.seekPending = &_seekPending;
@@ -1419,6 +1460,7 @@ static BOOL spProbeStreamEmitsBFrames(NSString *path) {
                         return q ? q->size() : (size_t)0;
                     }];
         }
+#endif
 #if DEBUG && !SP_APP_STORE
 #endif
 #if !SP_APP_STORE
@@ -1426,6 +1468,7 @@ static BOOL spProbeStreamEmitsBFrames(NSString *path) {
 #endif
 
         av_log_set_level(spDebug() ? AV_LOG_WARNING : AV_LOG_ERROR);
+#if SP_SUBTITLES
         _subtitleRenderer = [[SPSubtitleRenderer alloc] initWithDevice:_renderer.device
                                                                   logId:_spLogId];
 
@@ -1440,6 +1483,7 @@ static BOOL spProbeStreamEmitsBFrames(NSString *path) {
                 });
             }
         };
+#endif
 
 #if SP_APP_STORE
         if (!previewMode) {
@@ -1514,7 +1558,9 @@ static BOOL spProbeStreamEmitsBFrames(NSString *path) {
 - (void)dealloc {
     [self stop];
     _trialExecutor.reset();
+#if SP_ENHANCE
     [_generator shutdown];
+#endif
     spFrameQueueRelease(&_framesQueueClaimBytes);
     spFrameQueueRelease(&_motionQueueClaimBytes);
     for (auto &kv : _audioParCopies) avcodec_parameters_free(&kv.second);
@@ -1523,9 +1569,9 @@ static BOOL spProbeStreamEmitsBFrames(NSString *path) {
 
 - (void)ensureDisplayLink {
     if (_displayLink) return;
-    _displayLink = [_view displayLinkWithTarget:self selector:@selector(displayLinkTick:)];
+    _displayLink = [_display makeDisplayLinkWithTarget:self selector:@selector(displayLinkTick:)];
     if (!_displayLink) {
-        SPLOG(@"[Core] 无法创建 DisplayLink（macOS 14+ 需要）");
+        SPLOG(@"[Core] 无法创建 DisplayLink");
         return;
     }
     [_displayLink addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
@@ -1535,6 +1581,22 @@ static BOOL spProbeStreamEmitsBFrames(NSString *path) {
 #pragma mark - Opening media
 
 - (BOOL)openFileAtPath:(NSString *)path error:(NSError **)error {
+    NSURL *url = path ? [NSURL fileURLWithPath:path] : nil;
+    SPMediaSource *source = url ? [SPMediaSource localFileURL:url] : nil;
+    return [self openMediaSource:source pathOverride:path error:error];
+}
+
+- (BOOL)openMediaSource:(SPMediaSource *)source error:(NSError **)error {
+    _requestedStartSeconds = 0;
+    return [self openMediaSource:source pathOverride:source.pathHint error:error];
+}
+
+- (BOOL)openMediaSource:(SPMediaSource *)source startAt:(double)seconds error:(NSError **)error {
+    _requestedStartSeconds = MAX(0.0, seconds);
+    return [self openMediaSource:source pathOverride:source.pathHint error:error];
+}
+
+- (BOOL)openMediaSource:(SPMediaSource *)source pathOverride:(NSString *)path error:(NSError **)error {
     // Opening runs in the background. The main thread stops the current session,
     // publishes Opening, and returns without blocking the window or UI.
     const int64_t openT0 = spNowUs();
@@ -1579,7 +1641,9 @@ static BOOL spProbeStreamEmitsBFrames(NSString *path) {
         gen = ++_openGeneration;
         _speculativeFirstFrameRevoked.store(false, std::memory_order_release);
     }
-    NSString *pathCopy = [path copy];
+    NSString *pathCopy = [(path ?: source.pathHint ?: @"") copy];
+    _activeMediaSource = source;
+    [_activeMediaSource beginAccess];
     _currentFilePath = pathCopy;
 
     _position = _pendingStartSeconds;
@@ -1610,7 +1674,7 @@ static BOOL spProbeStreamEmitsBFrames(NSString *path) {
         self->_prepExcludedVideo = excludedSnapshot;
         int64_t tOpen0 = spNowUs();
 
-        int prepErr = [self prepareMediaInBackground:pathCopy generation:gen];
+        int prepErr = [self prepareMediaInBackground:pathCopy source:source generation:gen];
         int64_t prepUs = spNowUs() - tOpen0;
         if (spDebug()) {
             SPLOG(@"[Core] 后台准备: %lldms (demux+解码器)", prepUs / 1000);
@@ -1626,7 +1690,7 @@ static BOOL spProbeStreamEmitsBFrames(NSString *path) {
     return YES;
 }
 
-- (int)prepareMediaInBackground:(NSString *)path generation:(int64_t)openGen {
+- (int)prepareMediaInBackground:(NSString *)path source:(SPMediaSource *)source generation:(int64_t)openGen {
     _prepPath = path;
 
     if (_decoder) { [_decoder shutdown]; _decoder = nil; }
@@ -1653,7 +1717,13 @@ static BOOL spProbeStreamEmitsBFrames(NSString *path) {
     _openFailureHint.store(0);
     _demuxer->setExcludedVideoStreams(_prepExcludedVideo);
     if (!_prepExcludedVideo.empty()) SPLOG(@"[Resilient] 备用视频轨重开：排除 %zu 条已实证不可解的视频流", _prepExcludedVideo.size());
-    int ret = _demuxer->open(path.UTF8String, false);
+    int ret = AVERROR(EINVAL);
+    if (source && source.isRemote) {
+        std::shared_ptr<sp::MediaByteSource> byteSource = [source makeByteSource];
+        ret = byteSource ? _demuxer->open(std::move(byteSource), false) : AVERROR(EIO);
+    } else if (path.length > 0) {
+        ret = _demuxer->open(path.UTF8String, false);
+    }
     _containerIsMpegTs = ret == 0 && _demuxer->containerName().find("mpegts") != std::string::npos;
     _laneReadbackContainer = 0;
     if (ret == 0) {
@@ -1665,7 +1735,8 @@ static BOOL spProbeStreamEmitsBFrames(NSString *path) {
 
         _openFailureHint.store((int)_demuxer->openFailureHint());
         _indexWaitPrepState.reset();
-        if ((spresil::OpenFailureHint)_openFailureHint.load() == spresil::OpenFailureHint::IndexAtTailNotDownloaded) {
+        if ((!source || !source.isRemote) && path.length > 0 &&
+            (spresil::OpenFailureHint)_openFailureHint.load() == spresil::OpenFailureHint::IndexAtTailNotDownloaded) {
 
             auto st = std::make_shared<IndexWaitState>();
             _indexWaitPrepVerdict = spProbeIndexWait(path.UTF8String, *st);
@@ -1770,7 +1841,7 @@ static BOOL spProbeStreamEmitsBFrames(NSString *path) {
             ? [NSData dataWithBytes:par->extradata length:(NSUInteger)par->extradata_size]
             : nil;
         _reorderProbePkt = nil;
-        _reorderProbePath = [path copy];
+        _reorderProbePath = (source && source.isRemote) ? nil : [path copy];
         _restampNextPtsUs = -1;
         if (_sessionRestampSeq) {
             SPLOG(@"[Core] 坏重排修复会话：FFmpeg 解码（显示序）+ 按帧率顺序重打 pts");
@@ -2050,10 +2121,17 @@ static BOOL spProbeStreamEmitsBFrames(NSString *path) {
                           par->color_space == AVCOL_SPC_RGB ||
                           h264Profile == AV_PROFILE_H264_HIGH_444_PREDICTIVE ||
                           h264Profile == AV_PROFILE_H264_CAVLC_444;
-#if SP_APP_STORE
-    const bool forceSW = _sessionForceSW || rgbCoded;
+#if TARGET_OS_SIMULATOR
+    // iOS Simulator has no hardware video decoder, and its software VideoToolbox
+    // backend emits zeroed YUV planes on H.264 B-pyramid streams.
+    const bool simulatorSW = getenv("SP_SIM_ALLOW_VT") == nullptr;
 #else
-    const bool forceSW = getenv("SP_FORCE_SW") != nullptr || _sessionForceSW || rgbCoded;
+    const bool simulatorSW = false;
+#endif
+#if SP_APP_STORE
+    const bool forceSW = _sessionForceSW || rgbCoded || simulatorSW;
+#else
+    const bool forceSW = getenv("SP_FORCE_SW") != nullptr || _sessionForceSW || rgbCoded || simulatorSW;
 #endif
     int tbN = vs.timeBase.num, tbD = vs.timeBase.den;
 
@@ -2300,7 +2378,9 @@ static BOOL spProbeStreamEmitsBFrames(NSString *path) {
     if (![self startPipelineFromPrepareWithGeneration:openGen audioOnly:NO]) {
 
         [self discardFailedPrepare];
+#if SP_SUBTITLES
         [_subtitleRenderer resetTrack];
+#endif
         _renderer.subtitleTexture = nil;
         _subtitleActive = NO;
         _subtitleIsSRT = NO;
@@ -2524,6 +2604,7 @@ static BOOL spProbeStreamEmitsBFrames(NSString *path) {
     _proresGeomDropped = 0;
     _interpolationResetRequested.store(true);
     _interpolationPolicyEpoch.fetch_add(1);
+#if SP_ENHANCE
     {
 
         sp::SPFrameGeneratorMediaInfo info;
@@ -2536,6 +2617,7 @@ static BOOL spProbeStreamEmitsBFrames(NSString *path) {
         info.interlaced = _interpolationInterlaced;
         [_generator resetForNewMediaWithInfo:info];
     }
+#endif
     _interpolationPolicyStatusCode.store(-1);
 #if DEBUG && !SP_APP_STORE
 #endif
@@ -2644,8 +2726,10 @@ static BOOL spProbeStreamEmitsBFrames(NSString *path) {
 
         if ((spar->codec_id == AV_CODEC_ID_ASS || spar->codec_id == AV_CODEC_ID_SSA) &&
             spar->extradata && spar->extradata_size > 0) {
+#if SP_SUBTITLES
             [_subtitleRenderer setCodecPrivate:[NSData dataWithBytes:spar->extradata
                                                               length:spar->extradata_size]];
+#endif
         }
         _subtitleActive = YES;
         if (spDebug()) {
@@ -3309,8 +3393,8 @@ static BOOL spProbeStreamEmitsBFrames(NSString *path) {
         return NO;
     }
 
-    _requestedStartSeconds = MAX(0.0, seconds);
-    return [self openFileAtPath:url.path error:error];
+    SPMediaSource *source = [SPMediaSource localFileURL:url];
+    return [self openMediaSource:source startAt:seconds error:error];
 }
 
 #pragma mark - Controls
@@ -3504,7 +3588,9 @@ static BOOL spProbeStreamEmitsBFrames(NSString *path) {
 }
 
 static BOOL spThumbsEnabled(void) {
-#if SP_APP_STORE
+#if !SP_THUMBNAILER
+    return NO;
+#elif SP_APP_STORE
     return YES;
 #else
     static BOOL on = !(getenv("SP_THUMBS") && atoi(getenv("SP_THUMBS")) == 0);
@@ -3514,10 +3600,11 @@ static BOOL spThumbsEnabled(void) {
 
 - (BOOL)timelinePreviewEligible {
     return spThumbsEnabled() && !_previewMode && !_audioOnlySession.load() &&
-           _currentFilePath != nil;
+           _currentFilePath != nil && !_activeMediaSource.isRemote;
 }
 
 - (void)scheduleTimelineThumbnails {
+#if SP_THUMBNAILER
     if (spDebug() && _preparedDoviMapping && spThumbsEnabled() && !_previewMode) {
         SPLOG(@"[Thumb] Dolby Vision：缩略图走 Metal 转换核（逐图 RPU 重建）");
     }
@@ -3529,8 +3616,10 @@ static BOOL spThumbsEnabled(void) {
         if (self->_openGeneration.load() != gen) return;
         [[self ensureThumbnailerForGeneration:gen] startSweep];
     });
+#endif
 }
 
+#if SP_THUMBNAILER
 - (SPTimelineThumbnailer *)ensureThumbnailerForGeneration:(int64_t)gen {
 
     if (gen != _openGeneration.load() || ![self timelinePreviewEligible]) return nil;
@@ -3584,17 +3673,28 @@ static BOOL spThumbsEnabled(void) {
     _thumbnailer.spLogId = _spLogId;
     return _thumbnailer;
 }
+#endif
 
 - (nullable id)timelinePreviewImageAt:(double)seconds
                               isExact:(nullable BOOL *)outExact {
+#if SP_THUMBNAILER
     return [_thumbnailer previewImageAt:seconds isExact:outExact];
+#else
+    if (outExact) *outExact = NO;
+    return nil;
+#endif
 }
 
 - (nullable SPThumbDustSnapshot *)timelineDustSnapshot {
+#if SP_THUMBNAILER
     return [_thumbnailer dustSnapshot];
+#else
+    return nil;
+#endif
 }
 
 - (void)requestTimelinePreviewAt:(double)seconds {
+#if SP_THUMBNAILER
     if (_state == SPPlayerStateIdle || _state == SPPlayerStateOpening ||
         _state == SPPlayerStateFailed || seconds < 0) {
         return;
@@ -3608,10 +3708,15 @@ static BOOL spThumbsEnabled(void) {
 
     [[self ensureThumbnailerForGeneration:_openGeneration.load()]
         requestPreviewAt:seconds];
+#else
+    (void)seconds;
+#endif
 }
 
 - (void)cancelTimelinePreview {
+#if SP_THUMBNAILER
     [_thumbnailer cancelPreviewRequest];
+#endif
 }
 
 // A non-key window yields background scanning as described in the header. A
@@ -3755,14 +3860,11 @@ static BOOL spThumbsEnabled(void) {
 }
 
 - (void)setFrameInterpolationMode:(SPFrameInterpolationMode)mode {
-#ifndef SP_ENHANCE
-    // Builds without enhanced playback always converge on the normal off path.
-    // This also closes indirect entry points while preserving full teardown.
-    mode = SPFrameInterpolationModeOff;
+#if !SP_ENHANCE
+    (void)mode;
+    return;
 #else
-
     if (!spFullTier()) mode = SPFrameInterpolationModeOff;
-#endif
     if (mode != SPFrameInterpolationModeDoubleRate) mode = SPFrameInterpolationModeOff;
     // Apply the product ceiling to direct setters and automation as well as UI.
     // The worker code covers decoded dimensions growing beyond stream metadata.
@@ -3829,10 +3931,13 @@ static BOOL spThumbsEnabled(void) {
         if (_rendererCompareActive) { [_renderer setCompareBuffer:NULL]; _rendererCompareActive = false; }
     }
     if (spDebug()) SPLOG(@"[MEMC] 用户模式=%@", mode == SPFrameInterpolationModeDoubleRate ? @"2x" : @"off");
+#endif
 }
 
 - (BOOL)frameInterpolationAvailable {
-
+#if !SP_ENHANCE
+    return NO;
+#else
     if (!spFullTier()) return NO;
 
     const int resolved = [SPFrameBudgetGenerator availabilityIfResolved];
@@ -3840,6 +3945,7 @@ static BOOL spThumbsEnabled(void) {
     [SPFrameBudgetGenerator resolveAvailabilityAsync];
     if (@available(macOS 15.4, *)) return YES;
     return NO;
+#endif
 }
 
 - (void)notePresentedFrameForRate {
@@ -3876,15 +3982,19 @@ static BOOL spThumbsEnabled(void) {
 }
 
 - (double)frameInterpolationCoverage {
-
+#if !SP_ENHANCE
+    return 0.0;
+#else
     if (_frameInterpolationModeValue.load() == (int)SPFrameInterpolationModeOff) return 0.0;
     return _generator ? [_generator coverageRatio] : 0.0;
+#endif
 }
 
 - (BOOL)frameInterpolationActive {
     return _frameInterpolationActiveValue.load();
 }
 
+#if SP_ENHANCE
 - (sp::SPInterpolationPolicyCode)staticInterpolationBypassCode {
     if (_audioOnlySession.load()) {
         return sp::SPInterpolationPolicyCode::Active;
@@ -3916,8 +4026,12 @@ static BOOL spThumbsEnabled(void) {
     }
     return sp::SPInterpolationPolicyCode::Active;
 }
+#endif
 
 - (BOOL)frameInterpolationContentBypassed {
+#if !SP_ENHANCE
+    return NO;
+#else
     if ([self staticInterpolationBypassCode] !=
         sp::SPInterpolationPolicyCode::Active) {
         return YES;
@@ -3937,9 +4051,13 @@ static BOOL spThumbsEnabled(void) {
         default:
             return NO;
     }
+#endif
 }
 
 - (NSString *)frameInterpolationUnavailableDescription {
+#if !SP_ENHANCE
+    return @"";
+#else
     // Match the existing priority: current static facts precede worker status.
     // Use structured codes so localization and diagnostic wording never affect
     // which explanation the user receives.
@@ -3970,10 +4088,13 @@ static BOOL spThumbsEnabled(void) {
         default:
             return @"";
     }
+#endif
 }
 
 - (NSString *)frameInterpolationStatus {
-
+#if !SP_ENHANCE
+    return NSLocalizedString(@"memc.status.off", nil);
+#else
     const sp::SPInterpolationPolicyCode staticCode =
         [self staticInterpolationBypassCode];
     if (staticCode == sp::SPInterpolationPolicyCode::DisplayCadence) {
@@ -3988,6 +4109,7 @@ static BOOL spThumbsEnabled(void) {
     }
     std::lock_guard<std::mutex> lock(_interpolationStatusMtx);
     return [_frameInterpolationStatusValue copy] ?: NSLocalizedString(@"memc.status.unknown", nil);
+#endif
 }
 
 - (void)setVolume:(float)volume {
@@ -4007,7 +4129,9 @@ static BOOL spThumbsEnabled(void) {
 
 - (void)cancelPendingSubtitleLoad {
     _subLoadGen.fetch_add(1);
+#if SP_SUBTITLES
     [_subtitleRenderer invalidatePendingLoads];
+#endif
 }
 
 - (BOOL)loadSubtitleFile:(NSString *)path {
@@ -4017,6 +4141,13 @@ static BOOL spThumbsEnabled(void) {
 - (BOOL)loadSubtitleFile:(NSString *)path
                   silent:(BOOL)silent
               completion:(void (^)(BOOL))completion {
+#if !SP_SUBTITLES
+    (void)path;
+    (void)silent;
+    if (completion) dispatch_async(dispatch_get_main_queue(),
+                                   ^{ completion(NO); });
+    return NO;
+#else
     if (!_subtitleRenderer) {
         if (completion) dispatch_async(dispatch_get_main_queue(),
                                        ^{ completion(NO); });
@@ -4138,6 +4269,7 @@ static BOOL spThumbsEnabled(void) {
         });
     });
     return YES;
+#endif
 }
 
 - (void)setAspectMode:(NSInteger)mode { [_renderer setAspectMode:(int)mode]; [self refreshSubtitleDisplay]; }
@@ -4173,20 +4305,8 @@ static BOOL spThumbsEnabled(void) {
 
 - (void)applyDisplayLinkRate {
     if (!_displayLink) return;
-    NSScreen *scr = _view.window.screen ?: NSScreen.mainScreen;
-    double panelMax = (scr && scr.maximumFramesPerSecond > 0)
-                          ? (double)scr.maximumFramesPerSecond : 60.0;
-
-    NSNumber *screenNumber = scr.deviceDescription[@"NSScreenNumber"];
-    if (screenNumber) {
-        CGDirectDisplayID displayID = (CGDirectDisplayID)screenNumber.unsignedIntValue;
-        CGDisplayModeRef displayMode = CGDisplayCopyDisplayMode(displayID);
-        if (displayMode) {
-            double modeHz = CGDisplayModeGetRefreshRate(displayMode);
-            CGDisplayModeRelease(displayMode);
-            if (modeHz > 1.0 && modeHz < panelMax) panelMax = modeHz;
-        }
-    }
+    double panelMax = _display ? _display.maximumFramesPerSecond : 60.0;
+    if (panelMax <= 0.0) panelMax = 60.0;
     double previousPanelMax = _displayMaximumFPS.exchange(panelMax);
     if (fabs(previousPanelMax - panelMax) > 0.5) {
         {
@@ -4210,12 +4330,13 @@ static BOOL spThumbsEnabled(void) {
 }
 
 - (void)displayScreenChanged {
-    NSScreen *scr = _view.window.screen ?: NSScreen.mainScreen;
-    if (!scr || !_renderer) return;
+    if (!_display || !_renderer) return;
+    const CGFloat maxEDR = _display.currentEDRHeadroom;
+    const CGFloat potEDR = _display.potentialEDRHeadroom;
+    if (maxEDR <= 0.0) return;
     [self applyDisplayLinkRate];
     std::lock_guard<std::mutex> rlock(_renderMtx);
-    [_renderer updateOutputModeWithMaxEDR:scr.maximumExtendedDynamicRangeColorComponentValue
-                             potentialEDR:scr.maximumPotentialExtendedDynamicRangeColorComponentValue];
+    [_renderer updateOutputModeWithMaxEDR:maxEDR potentialEDR:potEDR];
     // Static frames must be redrawn immediately to replace pixels encoded for the
     // previous output mode. During playing or opening, EDR activation can emit
     // repeated notifications, and a synchronous redraw may block in nextDrawable
@@ -4621,9 +4742,7 @@ static constexpr double kSPResumeKeyframeMaxBackSec = 5.0;
 }
 
 - (CGSize)currentViewportPx {
-    CGFloat scale = _view.window ? _view.window.backingScaleFactor : 2.0;
-    return CGSizeMake(_view.bounds.size.width * scale,
-                      _view.bounds.size.height * scale);
+    return _display ? _display.viewportPixelSize : CGSizeZero;
 }
 
 - (void)wakeDecodeThread {
@@ -4671,8 +4790,10 @@ static constexpr double kSPResumeKeyframeMaxBackSec = 5.0;
     // callback now fails closed, and a stale renderer completion cannot unlock
     // the next session because publication carries the full open generation.
     _rendererConfiguredOpenGeneration.store(-1, std::memory_order_release);
+#if SP_THUMBNAILER
     [_thumbnailer shutdown];
     _thumbnailer = nil;
+#endif
 
     _presentStarveWallUs.store(0);
     // A cold-open software race may already have passed its generation check
@@ -4720,13 +4841,19 @@ static constexpr double kSPResumeKeyframeMaxBackSec = 5.0;
         _scrubHintUs.store(-1);
 
         [self destroyMotionInterpolatorOnDecodeThread];
+#if SP_ENHANCE
         [_generator discardReturnedFrames];
+#endif
         _subLoadGen.fetch_add(1);
+#if SP_SUBTITLES
         [_subtitleRenderer resetTrack];
+#endif
         if (releaseAudioScratch) {
             [_audioOutput stop]; // also cancel a not-yet-ready unit's start request
             [_audioOutput releaseSessionScratch];
         }
+        [_activeMediaSource endAccess];
+        _activeMediaSource = nil;
         [self setState:SPPlayerStateIdle];
         return;
     }
@@ -4821,8 +4948,9 @@ static constexpr double kSPResumeKeyframeMaxBackSec = 5.0;
     _firstFramePending.store(false);
     _seekMailbox.invalidate();
     _subLoadGen.fetch_add(1);
+#if SP_SUBTITLES
     [_subtitleRenderer resetTrack];
-
+#endif
     _renderer.subtitleTexture = nil;
 
     std::unordered_set<uint64_t>().swap(_subSeenEvents);
@@ -4839,6 +4967,8 @@ static constexpr double kSPResumeKeyframeMaxBackSec = 5.0;
     if (_videoParCopy) avcodec_parameters_free(&_videoParCopy);
     if (_thumbVideoPar) avcodec_parameters_free(&_thumbVideoPar);
     _demuxer->close();
+    [_activeMediaSource endAccess];
+    _activeMediaSource = nil;
     [self setState:SPPlayerStateIdle];
 }
 
@@ -5226,6 +5356,7 @@ static void spAudioRecoveryTrial(const SPAudioRecoveryRequest &req, const std::a
 - (void)recoverAudioAfterDecodeFailureAtUs:(int64_t)failUs openGen:(int64_t)openGen {
     if (_openGeneration.load(std::memory_order_acquire) != openGen || !_running.load() || !_hasAudio || !_audioActive) return;
     if (_state == SPPlayerStateIdle || _state == SPPlayerStateOpening || _state == SPPlayerStateFailed) return;
+    if (_activeMediaSource.isRemote) return;
     const int cur = _currentAudioTrackPub.load();
     NSString *path = [_currentFilePath copy];
     auto itp = _audioParCopies.find(cur);
@@ -5318,20 +5449,29 @@ static void spAudioRecoveryTrial(const SPAudioRecoveryRequest &req, const std::a
 
     dispatch_async(dispatch_get_main_queue(), ^{
         if (self->_openGeneration.load() != gen) return;
+        SPMediaSource *retrySource = self->_activeMediaSource;
         NSString *path = [self->_currentFilePath copy];
-        if (!path) return;
+        if (!path && !retrySource) return;
         std::set<int> ex = self->_sessionExcludedVideo;
         ex.insert(cur);
         self->_pendingExcludedVideo = ex;
         self->_pendingExcludedVideoPath = path;
         const double pos = MAX(0.0, self->_position);
         SP_RESLOG(@"视频轨（流#%d）不可解，改用文件里另一条视频轨（流#%d）重开 @%.1fs", cur, alt, pos);
-        [self openMediaAtURL:[NSURL fileURLWithPath:path] startAt:pos error:nil];
+        if (retrySource) {
+            [self openMediaSource:retrySource startAt:pos error:nil];
+        } else {
+            [self openMediaAtURL:[NSURL fileURLWithPath:path] startAt:pos error:nil];
+        }
     });
     return YES;
 }
 
 - (void)selectSubtitleTrackAtIndex:(NSInteger)streamIndex {
+#if !SP_SUBTITLES
+    (void)streamIndex;
+    return;
+#else
     if (!_running.load()) return;
     _subLoadGen.fetch_add(1);
     _generatedSubtitleActive.store(false);
@@ -5377,20 +5517,27 @@ static void spAudioRecoveryTrial(const SPAudioRecoveryRequest &req, const std::a
     if (spDebug()) SPLOG(@"[Track] 字幕轨切换 → 流#%ld", (long)streamIndex);
 
     if (_state != SPPlayerStateEnded) [self seekTo:_position precise:YES];
+#endif
 }
 
 - (void)setSubtitleScale:(double)scale {
     double s = MAX(0.25, MIN(scale, 3.0));
     if (fabs(s - _subtitleScale) < 0.001) return;
     _subtitleScale = s;
+#if SP_SUBTITLES
     [_subtitleRenderer setFontScale:s];
     [self refreshSubtitleDisplay];
+#endif
     if (spDebug()) SPLOG(@"[Track] 字幕大小=%.2f", s);
 }
 
 #pragma mark - Generated subtitles
 
 - (void)beginGeneratedSubtitleTrackWithHeader:(NSString *)assHeader {
+#if !SP_SUBTITLES
+    (void)assHeader;
+    return;
+#else
     if (!_running.load() || !_subtitleRenderer) return;
     _subLoadGen.fetch_add(1);
     {
@@ -5408,11 +5555,16 @@ static void spAudioRecoveryTrial(const SPAudioRecoveryRequest &req, const std::a
     _generatedSubtitleActive.store(true);
     [self refreshSubtitleDisplay];
     if (spDebug()) SPLOG(@"[Captions] 生成字幕轨开始");
+#endif
 }
 
 - (void)appendGeneratedSubtitleEvent:(NSString *)assEvent
                              startUs:(int64_t)startUs
                           durationUs:(int64_t)durationUs {
+#if !SP_SUBTITLES
+    (void)assEvent; (void)startUs; (void)durationUs;
+    return;
+#else
     if (!_generatedSubtitleActive.load() || !_subtitleRenderer) return;
     const char *utf8 = assEvent.UTF8String;
     if (!utf8) return;
@@ -5424,15 +5576,18 @@ static void spAudioRecoveryTrial(const SPAudioRecoveryRequest &req, const std::a
             [self refreshSubtitleDisplay];
         });
     }
+#endif
 }
 
 - (void)endGeneratedSubtitleTrack {
     if (!_generatedSubtitleActive.exchange(false)) return;
+#if SP_SUBTITLES
     if (!_subtitleRenderer) return;
     [_subtitleRenderer resetTrack];
     _renderer.subtitleTexture = nil;
     [self refreshSubtitleDisplay];
     if (spDebug()) SPLOG(@"[Captions] 生成字幕轨结束");
+#endif
 }
 
 - (BOOL)generatedSubtitleActive { return _generatedSubtitleActive.load(); }
@@ -5489,6 +5644,10 @@ static void spAudioRecoveryTrial(const SPAudioRecoveryRequest &req, const std::a
 #pragma mark - Subtitles
 
 - (void)decodeSubtitlePacket:(AVPacket *)pkt {
+#if !SP_SUBTITLES
+    (void)pkt;
+    return;
+#else
     if (pkt->size <= 0) return;
     if (_subCapExceeded) return;
     const uint8_t *data = pkt->data;
@@ -5557,6 +5716,7 @@ static void spAudioRecoveryTrial(const SPAudioRecoveryRequest &req, const std::a
     }
     if (text.length == 0) return nil;
     return [NSString stringWithFormat:@"%d,0,Default,,0,0,0,,%@", _subReadOrder++, text];
+#endif
 }
 
 static std::vector<uint8_t> spExtractAnnexBParamSets(const uint8_t *d, int size,
@@ -6114,7 +6274,9 @@ static void spApplyDecodeQoS() {
 }
 
 - (void)destroyMotionInterpolatorOnDecodeThread {
+#if SP_ENHANCE
     [_generator destroyEngine];
+#endif
 }
 
 - (PushResult)enqueueDecodedVideoBuffer:(CVPixelBufferRef)buffer
@@ -6162,6 +6324,10 @@ static void spApplyDecodeQoS() {
 }
 
 - (void)applyPendingInterpolationResetOnDecodeThread {
+#if !SP_ENHANCE
+    _interpolationResetRequested.store(false);
+    return;
+#else
     SPFrameInterpolationMode mode;
     uint64_t transitionEpoch;
     {
@@ -6317,6 +6483,7 @@ static void spApplyDecodeQoS() {
                                          !_interpolationCodedInterlacedSeen)
                     codecParameters:_videoParCopy];
     }
+#endif
 }
 
 - (void)processDecodedVideoOutput:(SPDecodedVideoOutput)output
@@ -6324,7 +6491,7 @@ static void spApplyDecodeQoS() {
     CVPixelBufferRef buffer = output.pixelBuffer;
     int64_t ptsUs = output.ptsUs;
     if (!buffer) return;
-#ifdef SP_ENHANCE
+#if SP_ENHANCE
     // Observe actual geometry even while Off. Stream metadata may keep its old
     // dimensions after a decoder reconfiguration. Only publish changes, and
     // do not let an earlier seek generation overwrite the current frame fact.
@@ -6356,6 +6523,7 @@ static void spApplyDecodeQoS() {
 }
 
 - (void)reinjectReturnedSourceFrames {
+#if SP_ENHANCE
     if (![_generator hasReturnedFrames]) return;
 
     if (_reinjectingReturnedFrames) return;
@@ -6366,6 +6534,7 @@ static void spApplyDecodeQoS() {
                     scanVerdict:SPDecodedVideoScanVerdictProgressive scanCovered:YES];
     }];
     _reinjectingReturnedFrames = NO;
+#endif
 }
 
 - (void)routeSourceBuffer:(CVPixelBufferRef)buffer
@@ -6379,6 +6548,19 @@ static void spApplyDecodeQoS() {
             return;
         }
 
+#if !SP_ENHANCE
+        (void)scanVerdict;
+        (void)scanCovered;
+        uint64_t interruptGeneration = _frames->interruptGeneration();
+        PushResult result = [self enqueueDecodedVideoBuffer:buffer ptsUs:ptsUs
+                                                 generation:generation
+                                        interruptGeneration:interruptGeneration];
+        if (result == PushResult::Pushed) return;
+        if (result == PushResult::Closed || !_running.load()) {
+            CVPixelBufferRelease(buffer);
+            return;
+        }
+#else
         int requested = _frameInterpolationModeValue.load();
         int committed = _frameInterpolationCommittedModeValue.load();
         if (_interpolationResetRequested.load() || requested != committed) {
@@ -6464,6 +6646,7 @@ static void spApplyDecodeQoS() {
         }
 
         _interpolationResetRequested.store(true);
+#endif
     }
 }
 
@@ -6603,7 +6786,9 @@ static void spApplyDecodeQoS() {
                 }
                 if (spDebug()) SPLOG(@"[Drain] 排空完成 共%d帧", _dbgDrainFrames);
                 _dbgDrainFrames = 0;
+#if SP_ENHANCE
                 [_generator breakPairChain];
+#endif
                 [self reinjectReturnedSourceFrames];
                 _eofDrainedGen.store(gen);
             }
@@ -7216,7 +7401,9 @@ static void spApplyDecodeQoS() {
     SP_G1_REASON("decode_exit");
     [self laneDiscardReadbackState];
     [self destroyMotionInterpolatorOnDecodeThread];
+#if SP_ENHANCE
     [_generator discardReturnedFrames];
+#endif
 }
 
 - (void)setMotionCompareEnabled:(BOOL)enabled {
@@ -7255,7 +7442,9 @@ static void spApplyDecodeQoS() {
     }
 
     if (_presentRetryPending && _lastFrameSynthetic) {
+#if SP_ENHANCE
         _generator.counters->dropped.fetch_add(1);
+#endif
     }
     if (!frame.synthetic &&
         _frameInterpolationCommittedModeValue.load() != SPFrameInterpolationModeOff) {
@@ -7270,7 +7459,9 @@ static void spApplyDecodeQoS() {
     [self updateSubtitleTextureForTime:frame.ptsUs];
     BOOL submitted = [_renderer renderPixelBuffer:frame.buffer];
     _presentRetryPending = !submitted;
+#if SP_ENHANCE
     if (submitted && frame.synthetic) _generator.counters->presented.fetch_add(1);
+#endif
     if (submitted) {
         _sessionEverPresented.store(true);
         // Only the first accepted frame of a generation needs publication.
@@ -7340,8 +7531,9 @@ static void spApplyDecodeQoS() {
         SPFrameSelectionDecision decision =
             spEvaluateImmediateFrame(spFrameMetadata(f), context);
         if (decision.action != SPFrameSelectionAction::Select) {
-
+#if SP_ENHANCE
             if (f.synthetic) _generator.counters->dropped.fetch_add(1);
+#endif
             CVPixelBufferRelease(f.buffer);
             continue;
         }
@@ -7829,8 +8021,10 @@ static void spApplyDecodeQoS() {
 
     bool exhausted = _demuxer->eof() && _eofDrainedGen.load() == _generation.load() &&
                      _videoPackets->size() == 0 &&
-                     (steadyQueue ? steadyQueue->size() : (size_t)0) == 0 &&
-                     [_generator pendingSourceFrameCount] == 0;
+                     (steadyQueue ? steadyQueue->size() : (size_t)0) == 0;
+#if SP_ENHANCE
+    exhausted = exhausted && [_generator pendingSourceFrameCount] == 0;
+#endif
 
     const bool audioBusy = exhausted && _audioActive &&
                            (_audioOutput.bufferedFrames > 0 || _audioPackets->size() > 0 ||
@@ -7852,6 +8046,7 @@ static void spApplyDecodeQoS() {
             !((audioBusy || audioCarried) && _laneSWCandidateRejected)) {
             _swTerminalFallbackTried = YES;
             _pendingForceSW = YES;
+            SPMediaSource *retrySource = _activeMediaSource;
             NSString *retryPath = [_currentFilePath copy];
             _pendingForceSWPath = retryPath;
             SPLOG(@"[Core] 解码持续失败（streak=%d，VT 后端，无管线画面）→ 全量软解重试本文件",
@@ -7860,7 +8055,11 @@ static void spApplyDecodeQoS() {
             const int64_t genAtFallback = _openGeneration;
             dispatch_async(dispatch_get_main_queue(), ^{
                 if (self->_openGeneration != genAtFallback) return;
-                [self openFileAtPath:retryPath error:nil];
+                if (retrySource) {
+                    [self openMediaSource:retrySource error:nil];
+                } else {
+                    [self openFileAtPath:retryPath error:nil];
+                }
             });
             return;
         }
@@ -7942,6 +8141,10 @@ static void spApplyDecodeQoS() {
 #pragma mark - Seek-frame delivery
 
 - (void)updateSubtitleTextureForTime:(int64_t)ptsUs {
+#if !SP_SUBTITLES
+    (void)ptsUs;
+    return;
+#else
     if (!_subtitleRenderer || !_subtitleRenderer.hasSubtitles) return;
 
     if (_lastViewportPx.width <= 0 || _lastViewportPx.height <= 0) {
@@ -7959,6 +8162,7 @@ static void spApplyDecodeQoS() {
     } else if (_renderer.subtitleTexture) {
         _renderer.subtitleTexture = nil;
     }
+#endif
 }
 
 - (BOOL)tryStepForwardFromFrameQueue {
@@ -7991,8 +8195,9 @@ static void spApplyDecodeQoS() {
             continue;
         }
         const int64_t prevPtsUs = _lastPresentedPtsUs;
-
+#if SP_SUBTITLES
         [_subtitleRenderer forceNextSample];
+#endif
         const BOOL submitted = [self presentDecodedFrame:f];
         CVPixelBufferRelease(f.buffer);
         if (!submitted) {
@@ -8043,8 +8248,9 @@ static void spApplyDecodeQoS() {
                 SPFrameSelectionAction::DropStaleInterpolationPolicy ||
             previewDecision.action ==
                 SPFrameSelectionAction::DropBeforeSeekBurst) {
-
+#if SP_ENHANCE
             if (f.synthetic) _generator.counters->dropped.fetch_add(1);
+#endif
             CVPixelBufferRelease(f.buffer);
             continue;
         }
@@ -8063,7 +8269,9 @@ static void spApplyDecodeQoS() {
             // subtitle throttle override. Arm it immediately beside the actual
             // settled-frame presentation so even back-to-back 60fps steps
             // sample libass at the exact selected PTS.
+#if SP_SUBTITLES
             [_subtitleRenderer forceNextSample];
+#endif
         }
         BOOL submitted = [self presentDecodedFrame:f];
         CVPixelBufferRelease(f.buffer);
@@ -8256,8 +8464,9 @@ static void spApplyDecodeQoS() {
             _frameInterpolationModeValue.load() == SPFrameInterpolationModeDoubleRate;
     }
     if (!retryIsCurrent) {
-
+#if SP_ENHANCE
         if (motionPath && _lastFrameSynthetic) _generator.counters->dropped.fetch_add(1);
+#endif
         _presentRetryPending = NO;
         _presentRetryCompletesPausedSeek = NO;
         return NO;
@@ -8274,7 +8483,9 @@ static void spApplyDecodeQoS() {
         [self noteFramePresentedForCoarseLanding:_lastFrameGeneration
                                            ptsUs:_lastPresentedPtsUs
                                        submitted:YES];
+#if SP_ENHANCE
         if (motionPath && _lastFrameSynthetic) _generator.counters->presented.fetch_add(1);
+#endif
         if (countPresented) { _pacePresented++; [self notePresentedFrameForRate]; }
         _sessionEverPresented.store(true);
         _lastSubmittedVideoGeneration.store(_lastFrameGeneration,
@@ -8322,11 +8533,15 @@ static void spApplyDecodeQoS() {
                 SPFrameSelectionDecision decision =
                     spEvaluateImmediateFrame(spFrameMetadata(f), context);
                 if (decision.action != SPFrameSelectionAction::Select) {
+#if SP_ENHANCE
                     if (f.synthetic) _generator.counters->dropped.fetch_add(1);
+#endif
                     CVPixelBufferRelease(f.buffer);
                     continue;
                 }
+#if SP_SUBTITLES
                 [_subtitleRenderer forceNextSample];
+#endif
                 BOOL submitted = [self presentDecodedFrame:f];
                 CVPixelBufferRelease(f.buffer);
                 [self noteFramePresentedForCoarseLanding:f.gen ptsUs:f.ptsUs submitted:submitted];
@@ -8401,7 +8616,9 @@ static void spApplyDecodeQoS() {
                     SPFrameSelectionAction::DropStaleGeneration ||
                 decision.action ==
                     SPFrameSelectionAction::DropBeforeSeekTarget) {
+#if SP_ENHANCE
                 if (f.synthetic) _generator.counters->dropped.fetch_add(1);
+#endif
                 CVPixelBufferRelease(f.buffer);
                 continue;
             }
@@ -8409,7 +8626,9 @@ static void spApplyDecodeQoS() {
                 [self clearReachedSeekTargetAtPts:f.ptsUs direct:NO];
             }
             if (got) {
+#if SP_ENHANCE
                 if (selectedFrame.synthetic) _generator.counters->dropped.fetch_add(1);
+#endif
                 CVPixelBufferRelease(selectedFrame.buffer);
                 _paceDropped++;
                 _lateDropCounter.fetch_add(1, std::memory_order_relaxed);
@@ -8892,16 +9111,14 @@ static void spApplyDecodeQoS() {
     int64_t edrNowUs = spNowUs();
     if (edrNowUs - _edrPollAtUs > 250000) {
         _edrPollAtUs = edrNowUs;
-        NSScreen *scr = _view.window.screen;
-
-        CGFloat edrCur = scr ? scr.maximumExtendedDynamicRangeColorComponentValue : 0;
+        CGFloat edrCur = _display ? _display.currentEDRHeadroom : 0.0;
 #if !SP_APP_STORE
 
         static const double pinned = (spAutomation() && getenv("SP_EDR_HEADROOM"))
                                          ? atof(getenv("SP_EDR_HEADROOM")) : 0.0;
         if (pinned > 0) edrCur = pinned;
 #endif
-        if (scr && fabs(edrCur - _edrLastPushed) > 0.01) {
+        if (edrCur > 0.0 && fabs(edrCur - _edrLastPushed) > 0.01) {
             _edrLastPushed = edrCur;
             [_renderer setDisplayEDRHeadroom:edrCur];
         }
@@ -9024,15 +9241,23 @@ static void spApplyDecodeQoS() {
         int64_t nowV = spNowUs();
         if (_paceLogAtUs == 0) _paceLogAtUs = nowV;
         if (nowV - _paceLogAtUs >= 5000000) {
+#if SP_ENHANCE
+            const uint64_t memcGen = _generator.counters->generated.load();
+            const uint64_t memcPres = _generator.counters->presented.load();
+            const uint64_t memcDrop = _generator.counters->dropped.load();
+            const uint64_t memcBypass = _generator.counters->bypassed.load();
+#else
+            const uint64_t memcGen = 0, memcPres = 0, memcDrop = 0, memcBypass = 0;
+#endif
             SPLOG(@"[Pace] 5s: 提交=%lld 迟到丢帧=%lld 饥饿tick=%lld 队深=%zu 慢tick=%lld 最慢=%.1fms 钟跳=%lld 最大跳=%.1fms MEMC(gen=%llu submitted=%llu drop=%llu bypass=%llu) 提交间隔峰值=%.1fms",
                   _pacePresented, _paceDropped, _paceStarved,
                   steadyQueue ? steadyQueue->size() : 0,
                   _paceSlowTicks, _paceTickMaxUs / 1000.0,
                   _paceClockJumps, _paceClockJumpMaxUs / 1000.0,
-                  (unsigned long long)_generator.counters->generated.load(),
-                  (unsigned long long)_generator.counters->presented.load(),
-                  (unsigned long long)_generator.counters->dropped.load(),
-                  (unsigned long long)_generator.counters->bypassed.load(),
+                  (unsigned long long)memcGen,
+                  (unsigned long long)memcPres,
+                  (unsigned long long)memcDrop,
+                  (unsigned long long)memcBypass,
                   _paceCommitGapMaxUs / 1000.0);
             _pacePresented = _paceDropped = _paceStarved = 0;
             _paceSlowTicks = 0; _paceTickMaxUs = 0;
@@ -9062,11 +9287,17 @@ static void spApplyDecodeQoS() {
         if (f.buffer) CVPixelBufferRelease(f.buffer);
     });
     if (auto motionFrames = _motionFramesPublished.load()) {
+#if SP_ENHANCE
         auto *droppedCounter = &_generator.counters->dropped;
         motionFrames->drain([droppedCounter](DecodedFrame f) {
             if (f.synthetic) droppedCounter->fetch_add(1);
             if (f.buffer) CVPixelBufferRelease(f.buffer);
         });
+#else
+        motionFrames->drain([](DecodedFrame f) {
+            if (f.buffer) CVPixelBufferRelease(f.buffer);
+        });
+#endif
     }
 }
 
@@ -9083,7 +9314,9 @@ alignToleranceUs:(int64_t)alignToleranceUs {
     _frameStepAheadUs = 0;
 
     _pacePrevPresentUs = 0;
+#if SP_THUMBNAILER
     [_thumbnailer noteInteraction];
+#endif
 
     _demuxer->preemptIndexPrefetch();
 
@@ -9120,7 +9353,9 @@ alignToleranceUs:(int64_t)alignToleranceUs {
     _approxMediaNowUs.store(us);
 
     if (_presentRetryPending && _lastFrameSynthetic) {
+#if SP_ENHANCE
         _generator.counters->dropped.fetch_add(1);
+#endif
     }
     if (_lastFrameBuffer) { CVPixelBufferRelease(_lastFrameBuffer); _lastFrameBuffer = NULL; }
     if (_compareRealFrame) { CVPixelBufferRelease(_compareRealFrame); _compareRealFrame = NULL; }
@@ -10296,6 +10531,7 @@ NSErrorUserInfoKey const SPPlayerErrorTerminalKey = @"SPPlayerErrorTerminal";
 - (BOOL)isPlaying { return _state == SPPlayerStatePlaying; }
 
 - (NSString *)currentFilePath { return _currentFilePath; }
+- (SPMediaSource *)currentMediaSource { return _activeMediaSource; }
 
 - (SPVideoInfo)videoInfo {
     SPVideoInfo info;
@@ -10314,6 +10550,10 @@ NSErrorUserInfoKey const SPPlayerErrorTerminalKey = @"SPPlayerErrorTerminal";
 #pragma mark - Decoder prewarming
 
 extern "C" void SPPrewarmVideoDecoders(void) {
+#if TARGET_OS_SIMULATOR
+    // Simulator playback uses software decoding rather than Simulator VideoToolbox.
+    return;
+#else
     if (gVtWarmIssued.exchange(true)) return;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         if (gRealOpenIssued.load()) return;
@@ -10324,6 +10564,7 @@ extern "C" void SPPrewarmVideoDecoders(void) {
 
         if (spDebug()) NSLog(@"[Launch] VT预热(main入口): %lldms", (spNowUs() - t0) / 1000);
     });
+#endif
 }
 
 @implementation SPDamageSnapshot

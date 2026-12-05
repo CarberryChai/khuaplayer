@@ -1,5 +1,6 @@
 # Build products (the root-level .app remains available locally but is not committed)
 .build/
+.build-ios/
 build/
 # Numbered copies created by Finder's "Keep Both" action (for example,
 # Khua 2.app). Unregister them with lsregister before deletion to avoid
@@ -47,3 +48,5 @@ ThirdParty/subtitles-build/
 ThirdParty/subtitles-min/
 # Self-built Sparkle artifacts; Scripts/build_sparkle.sh recreates them.
 ThirdParty/sparkle-min/
+# Self-built iOS static slices and xcframeworks; Scripts/build_ios_deps.sh recreates them.
+ThirdParty/ios/

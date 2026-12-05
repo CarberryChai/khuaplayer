@@ -1,6 +1,14 @@
 // Objective-C interface exposed to Swift.
 // Keep C++ types out of this header because Swift cannot bridge them.
-#import <Cocoa/Cocoa.h>
+#import <TargetConditionals.h>
+#import <Foundation/Foundation.h>
+#import <CoreGraphics/CoreGraphics.h>
+#import <QuartzCore/QuartzCore.h>
+#if TARGET_OS_OSX
+#import <AppKit/AppKit.h>
+#endif
+#import "SPDisplayEnvironment.h"
+#import "SPMediaSource.h"
 #import "SPDustSnapshot.h"
 #import "SPDamageSnapshot.h"
 
@@ -73,11 +81,16 @@ NS_SWIFT_UI_ACTOR
 @end
 
 @interface SPPlayerCore : NSObject
+- (instancetype)initWithMetalLayer:(CAMetalLayer *)layer
+                           display:(id<SPDisplayEnvironment>)display
+                       previewMode:(BOOL)previewMode;
+#if TARGET_OS_OSX
 - (instancetype)initWithView:(NSView *)view;
 // Quick Look skips playback prewarming, subtitle selection and timeline
 // thumbnails. The shared media framework contains subtitle support, but
 // preview sessions do not initialize subtitle rendering.
 - (instancetype)initWithView:(NSView *)view previewMode:(BOOL)previewMode;
+#endif
 
 // Probe display dimensions in pixels, including sample aspect ratio, from
 // container headers without creating a decoder. Failure or audio-only media
@@ -125,12 +138,15 @@ NS_SWIFT_UI_ACTOR
 - (void)setMotionCompareEnabled:(BOOL)enabled;
 
 @property (nonatomic, readonly, copy, nullable) NSString *currentFilePath;
+@property (nonatomic, readonly, strong, nullable) SPMediaSource *currentMediaSource;
 
 - (BOOL)openFileAtPath:(NSString *)path error:(NSError **)error;
 - (BOOL)openMediaAtURL:(NSURL *)url error:(NSError **)error;
 // Open at the resume position by seeking before the first decode, avoiding
 // presentation of the beginning followed by a second seek.
 - (BOOL)openMediaAtURL:(NSURL *)url startAt:(double)seconds error:(NSError **)error;
+- (BOOL)openMediaSource:(SPMediaSource *)source error:(NSError **)error;
+- (BOOL)openMediaSource:(SPMediaSource *)source startAt:(double)seconds error:(NSError **)error;
 - (void)play;
 - (void)pause;
 - (void)togglePlayPause;

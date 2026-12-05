@@ -13,7 +13,6 @@
 
 #import <Metal/Metal.h>
 #import <CoreVideo/CoreVideo.h>
-#import <AppKit/AppKit.h>
 #import <simd/simd.h>
 #if !SP_APP_STORE
 #import <CoreImage/CoreImage.h>
@@ -483,6 +482,13 @@ static_assert((float)kSPDragFxLevelCount >= kSPDragFxFarLevel &&
 static_assert(kSPDragFxNearLevel <= kSPDragFxFarLevel);
 
 - (instancetype)initWithLayer:(CAMetalLayer *)layer logId:(unsigned)logId {
+    return [self initWithLayer:layer logId:logId initialEDR:1.0 potentialEDR:1.0];
+}
+
+- (instancetype)initWithLayer:(CAMetalLayer *)layer
+                        logId:(unsigned)logId
+                   initialEDR:(CGFloat)currentEDR
+                 potentialEDR:(CGFloat)potentialEDR {
     self = [super init];
     if (self) {
         _spLogId = logId;
@@ -517,9 +523,8 @@ static_assert(kSPDragFxNearLevel <= kSPDragFxFarLevel);
             (getenv("SP_DRAWABLES") && atoi(getenv("SP_DRAWABLES")) == 2) ? 2 : 3;
 #endif
 
-        NSScreen *scr = NSScreen.screens.firstObject;
-        CGFloat maxEDR = scr ? scr.maximumExtendedDynamicRangeColorComponentValue : 1.0;
-        CGFloat potEDR = scr ? scr.maximumPotentialExtendedDynamicRangeColorComponentValue : 1.0;
+        CGFloat maxEDR = currentEDR > 0.0 ? currentEDR : 1.0;
+        CGFloat potEDR = potentialEDR > 0.0 ? potentialEDR : 1.0;
 #if !SP_APP_STORE
         const char *forceEDR = getenv("SP_FORCE_EDR");
         if (forceEDR) { maxEDR = spForcedEDRHeadroom(); potEDR = 10.0; }
@@ -2179,7 +2184,7 @@ static bool spRenderInlineMode(void) {
         }
     }
 
-#if !SP_APP_STORE
+#if !SP_APP_STORE && !TARGET_OS_SIMULATOR
     static const bool vstatsOn = getenv("SP_VSTATS") != nullptr;
     if (vstatsOn) {
         __weak SPMetalRenderer *wself = self;
@@ -2226,6 +2231,7 @@ static bool spRenderInlineMode(void) {
         }];
     }
 #endif
+#if !TARGET_OS_SIMULATOR
     if (spDebug() && _logNextPresent.exchange(false)) {
         int64_t tCommit = spNowUs();
         const unsigned logId = _spLogId;
@@ -2235,6 +2241,7 @@ static bool spRenderInlineMode(void) {
                   logId, (spNowUs() - tCommit) / 1000.0);
         }];
     }
+#endif
 #if !SP_APP_STORE
 
     id<MTLTexture> dumpTex = nil;

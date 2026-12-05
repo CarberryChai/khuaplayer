@@ -17,6 +17,7 @@
 #include "SPResilience.hpp"
 #include "Recovery/RecoveryTypes.hpp"
 #include "SPReadSourceView.hpp"
+#include "SPMediaByteSource.hpp"
 #include "SPDoviTransport.hpp"
 #include "SPVideoOrientation.hpp"
 
@@ -162,6 +163,8 @@ public:
     Demuxer& operator=(const Demuxer&) = delete;
 
     int open(const std::string& path, bool analyze = true);
+    int open(std::shared_ptr<MediaByteSource> source, bool analyze = true);
+    bool hasByteSource() const { return byteSource_ != nullptr; }
 
     int analyzeStreams();
 
@@ -290,11 +293,7 @@ public:
 
     void deferIndexPrefetch();
 
-    bool indexPrefetchWanted() const {
-        return localIO_ != nullptr &&
-               !prefetchIssued_.load(std::memory_order_acquire) &&
-               !indexPrefetchBlocked_.load(std::memory_order_acquire);
-    }
+    bool indexPrefetchWanted() const;
 
     void startVolumeKeepAliveIfNeeded();
 
@@ -322,7 +321,9 @@ private:
     void rebuildStreamTable();
     bool attachLocalIO(const std::string& path, const std::shared_ptr<LocalFileIO>& source = {});
     void detachLocalIO();
+    int openInternal(const std::string& path, std::shared_ptr<MediaByteSource> source, bool analyze);
 
+    std::shared_ptr<MediaByteSource> byteSource_;
     AVFormatContext* fmtCtx_ = nullptr;
     AVIOContext* avio_ = nullptr;
 

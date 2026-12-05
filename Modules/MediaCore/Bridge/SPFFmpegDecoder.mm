@@ -7,7 +7,14 @@
 #import "SPDoviFrame.h"
 #import "SPPlanarPixelFormat.h"
 
+#if TARGET_OS_OSX
 #import <IOSurface/IOSurface.h>
+#else
+#import <IOSurface/IOSurfaceRef.h>
+#ifndef kIOReturnSuccess
+#define kIOReturnSuccess 0
+#endif
+#endif
 #include <dav1d/dav1d.h>
 
 extern "C" {
@@ -673,6 +680,9 @@ static void spDav1dDataFree(const uint8_t *data, void *cookie) {
         (__bridge NSString *)kCVPixelBufferWidthKey : @(ow),
         (__bridge NSString *)kCVPixelBufferHeightKey : @(oh),
         (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey : @{},
+#if TARGET_OS_IPHONE
+        (__bridge NSString *)kCVPixelBufferMetalCompatibilityKey : @YES,
+#endif
     };
     NSDictionary *poolOpts = @{
         (__bridge NSString *)kCVPixelBufferPoolMinimumBufferCountKey : @6,

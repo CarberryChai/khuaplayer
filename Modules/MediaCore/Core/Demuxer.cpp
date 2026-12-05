@@ -29,10 +29,15 @@ extern "C" {
 #include <condition_variable>
 #include <map>
 #include <mutex>
+#include <TargetConditionals.h>
 #include <pthread.h>
+#if TARGET_OS_OSX
 #include <libproc.h>
+#endif
 #include <sys/mount.h>
+#if TARGET_OS_OSX
 #include <sys/proc_info.h>
+#endif
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <thread>
@@ -52,6 +57,7 @@ namespace sp {
 static bool isRealVideoStream(const AVStream* s);
 
 struct LocalFileIO {
+    std::shared_ptr<MediaByteSource> byteSource;
     int fd = -1;
     int64_t size = 0;
     dev_t sourceDev = 0;
@@ -189,7 +195,7 @@ struct LocalFileIO {
 };
 
 static bool spLocalSourceUnchanged(const LocalFileIO& io) {
-
+    if (io.fd < 0 && io.byteSource) return true;
     const auto mode = (spgrow::Mode)io.growthMode.load(std::memory_order_relaxed);
     const int64_t baseSize = io.size;
     const timespec baseMtime = io.sourceMtime;
@@ -281,11 +287,17 @@ static void spLocalIOReaderLoop(std::shared_ptr<LocalFileIO> io) {
         int err = EINTR;
         if (hardStallUs > 0) spSleepUninterruptible(hardStallUs);
         if (!io->abortRequested.load()) {
-            do {
-                n = pread(io->fd, dst, want, pos);
-                err = n < 0 ? errno : 0;
+            if (io->fd < 0 && io->byteSource) {
+                const ByteReadResult r = io->byteSource->readAt(pos, dst, want, &io->abortRequested);
+                n = (ssize_t)r.bytes;
+                err = r.err;
+            } else {
+                do {
+                    n = pread(io->fd, dst, want, pos);
+                    err = n < 0 ? errno : 0;
 
-            } while (n < 0 && err == EINTR && !io->abortRequested.load());
+                } while (n < 0 && err == EINTR && !io->abortRequested.load());
+            }
         }
         io->inRead.store(false);
         lk.lock();
@@ -335,12 +347,18 @@ static void spLocalIOInlineRead(LocalFileIO* io, uint8_t* dst, size_t want, int6
     if (hardStallUs > 0) spSleepUninterruptible(hardStallUs);
     ssize_t n;
     int savedErrno = 0;
-    do {
-        n = pread(io->fd, dst, want, pos);
-        savedErrno = n < 0 ? errno : 0;
+    if (io->fd < 0 && io->byteSource) {
+        const ByteReadResult r = io->byteSource->readAt(pos, dst, want, io->abortFlag);
+        n = (ssize_t)r.bytes;
+        savedErrno = r.err;
+    } else {
+        do {
+            n = pread(io->fd, dst, want, pos);
+            savedErrno = n < 0 ? errno : 0;
 
-    } while (n < 0 && savedErrno == EINTR &&
-             !(io->abortFlag && io->abortFlag->load()));
+        } while (n < 0 && savedErrno == EINTR &&
+                 !(io->abortFlag && io->abortFlag->load()));
+    }
     io->inRead.store(false);
     *outN = n;
     *outErrno = savedErrno;
@@ -427,12 +445,10 @@ static void spSetGrowthMode(LocalFileIO* io, SourceGrowthPub* pub, spgrow::Mode 
 }
 
 static int spPathWriterOpen(const std::string& path) {
-#if SP_APP_STORE
-
+#if SP_APP_STORE || !TARGET_OS_OSX
     (void)path;
     return -1;
-#endif
-
+#else
     struct stat target {};
     if (::stat(path.c_str(), &target) != 0) return -1;
     const int64_t t0 = spNowUs();
@@ -468,6 +484,7 @@ static int spPathWriterOpen(const std::string& path) {
         fprintf(stderr, "[Grow] 写入方查询 %.2f ms（检查 %d 个进程%s）→ %d\n", (spNowUs() - t0) / 1000.0, inspected,
                 unknown ? "，另有读不到 fd 表的" : "", result);
     return result;
+#endif
 }
 
 static int spGrowthWriterOpen(LocalFileIO* io, int64_t mono) {
@@ -644,7 +661,7 @@ static int64_t spAuxStallUs() {
 }
 
 static int64_t spLocalIOReadOutsideAvio(LocalFileIO* io, int64_t pos, uint8_t* out, size_t n, bool retainLanding = true) {
-    if (!io || io->fd < 0 || pos < 0 || (!out && n)) return AVERROR(EINVAL);
+    if (!io || (io->fd < 0 && !io->byteSource) || pos < 0 || (!out && n)) return AVERROR(EINVAL);
     if ((io->abortFlag && io->abortFlag->load()) || io->abortRequested.load()) return AVERROR_EXIT;
     if (n == 0) return 0;
     const int64_t stallUs = spAuxStallUs();
@@ -680,7 +697,7 @@ static int64_t spLocalIOReadOutsideAvio(LocalFileIO* io, int64_t pos, uint8_t* o
 }
 
 static int64_t spLocalIOReadSwap(LocalFileIO* io, int64_t pos, size_t n, std::vector<uint8_t>& dst) {
-    if (!io || io->fd < 0 || pos < 0) return AVERROR(EINVAL);
+    if (!io || (io->fd < 0 && !io->byteSource) || pos < 0) return AVERROR(EINVAL);
     if ((io->abortFlag && io->abortFlag->load()) || io->abortRequested.load()) return AVERROR_EXIT;
     bool swapPath = n > 0 && n <= LocalFileIO::kAuxLandingCap && io->readerActive.load(std::memory_order_relaxed);
     if (swapPath) {
@@ -709,7 +726,7 @@ static int64_t spLocalIOReadSwap(LocalFileIO* io, int64_t pos, size_t n, std::ve
 }
 
 static int64_t spLocalIOReadIntoOwned(LocalFileIO* io, int64_t pos, uint8_t* owned, size_t n) {
-    if (!io || io->fd < 0 || pos < 0 || (!owned && n)) return AVERROR(EINVAL);
+    if (!io || (io->fd < 0 && !io->byteSource) || pos < 0 || (!owned && n)) return AVERROR(EINVAL);
     if ((io->abortFlag && io->abortFlag->load()) || io->abortRequested.load()) return AVERROR_EXIT;
     if (n == 0) return 0;
     const int64_t stallUs = spAuxStallUs();
@@ -1295,9 +1312,13 @@ static int spLocalIOReadRaw(void* opaque, uint8_t* buf, int len) {
 
 static int64_t spLocalIOSeek(void* opaque, int64_t offset, int whence) {
     auto* io = (LocalFileIO*)opaque;
+    if (io->byteSource && !io->byteSource->isSeekable()) {
+        return AVERROR(ENOSYS);
+    }
     whence &= ~AVSEEK_FORCE;
     const int64_t logicalSize = io->virtualSize > io->size ? io->virtualSize : io->size;
-    if (whence == AVSEEK_SIZE) return logicalSize;
+    if (whence == AVSEEK_SIZE) return logicalSize >= 0 ? logicalSize : AVERROR(ENOSYS);
+    if (whence == SEEK_END && logicalSize < 0) return AVERROR(ENOSYS);
     int64_t target;
     switch (whence) {
         case SEEK_SET: target = offset; break;
@@ -1320,6 +1341,83 @@ static bool spIsPlainPath(const std::string& path) {
 }
 
 bool Demuxer::attachLocalIO(const std::string& path, const std::shared_ptr<LocalFileIO>& source) {
+    if (byteSource_ && byteSource_->nativeFd() < 0) {
+        if (source && !spLocalSourceUnchanged(*source)) return false;
+        remoteVolume_ = byteSource_->isRemote();
+        std::shared_ptr<LocalFileIO> io;
+        try { io = std::make_shared<LocalFileIO>(); }
+        catch (const std::bad_alloc&) { return false; }
+        io->byteSource = byteSource_;
+        io->fd = -1;
+        io->size = byteSource_->size();
+        io->localFilesystem = false;
+        io->remote = remoteVolume_;
+        io->abortFlag = &abortIO_;
+        io->debug = spDebug();
+        io->growthPub = growthPub_;
+        io->growthYield = growthYield_;
+        if (!source) {
+            growthPub_->mode.store(0, std::memory_order_relaxed);
+            growthPub_->waitingSinceUs.store(0, std::memory_order_relaxed);
+            growthPub_->lastGrowthUs.store(0, std::memory_order_relaxed);
+            growthPub_->downloadHint.store(false, std::memory_order_relaxed);
+            growthPub_->pendingZeroPos.store(-1, std::memory_order_relaxed);
+            growthPub_->inPlaceFill.store(false, std::memory_order_relaxed);
+            growthPub_->liveSize.store(io->size > 0 ? io->size : 0, std::memory_order_relaxed);
+            std::lock_guard<std::mutex> lk(growthPub_->pathMtx);
+            growthPub_->path.clear();
+            std::lock_guard<std::mutex> jlk(pendingJobMtx_);
+            pendingJob_->cancelled.store(true);
+            pendingJob_ = std::make_shared<PendingScanJob>();
+            byteTimeMapCaptured_ = false;
+        }
+        io->patches = spresil::PatchOverlay(pendingPatches_);
+        io->virtualSize = io->size;
+        if (io->size >= 0) {
+            for (const spresil::Patch& pt : io->patches) {
+                io->virtualSize = std::max<int64_t>(io->virtualSize, pt.offset + (int64_t)pt.bytes.size());
+            }
+        }
+        int bufKB = 256;
+#if !SP_APP_STORE
+        if (const char* e = getenv("SP_IO_BUFKB")) {
+            int v = atoi(e);
+            if (v >= 4 && v <= 4096) bufKB = v;
+        }
+#endif
+        size_t bufSize = (size_t)bufKB * 1024;
+        if ((int64_t)bufSize > io->stageCap) io->stageCap = (int)bufSize;
+        uint8_t* buf = (uint8_t*)av_malloc(bufSize);
+        if (!buf) return false;
+        AVIOContext* ctx = avio_alloc_context(buf, (int)bufSize, 0 /*write*/, io.get(),
+                                              spLocalIORead, nullptr,
+                                              byteSource_->isSeekable() ? spLocalIOSeek : nullptr);
+        if (!ctx) { av_free(buf); return false; }
+        if (!byteSource_->isSeekable()) {
+            ctx->seekable = 0;
+        }
+        avio_ = ctx;
+        io->activityUs = ioActivityUs_;
+        {
+            std::lock_guard<std::mutex> lk(ioMtx_);
+            localIO_ = io;
+        }
+        bool inlineIO = false;
+#if !SP_APP_STORE
+        if (const char* e = getenv("SP_IO_INLINE")) inlineIO = *e && strcmp(e, "0") != 0;
+#endif
+        if (!inlineIO) {
+            try {
+                std::thread(spLocalIOReaderLoop, io).detach();
+                io->readerActive.store(true);
+            } catch (...) {
+                if (spDebug()) fprintf(stderr, "[DemuxIO] reader thread start failed, falling back to inline read\n");
+            }
+        }
+        fmtCtx_->pb = ctx;
+        fmtCtx_->flags |= AVFMT_FLAG_CUSTOM_IO;
+        return true;
+    }
     if (!spIsPlainPath(path)) return false;
     if (source && !spLocalSourceUnchanged(*source)) return false;
     int fd = source ? fcntl(source->fd, F_DUPFD_CLOEXEC, 0) : ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
@@ -1971,7 +2069,7 @@ extern "C" int64_t SPSpeculativeOpenWarm(const char* path, double resumeSec, dou
 }
 
 void Demuxer::startVolumeKeepAliveIfNeeded() {
-    if (!localIO_ || !remoteVolume_) return;
+    if (!localIO_ || localIO_->fd < 0 || !remoteVolume_) return;
     if (!admitAuxWorker("keepalive")) return;
     AuxWorkerReservation rsv{auxWorkers_, true};
     if (keepAliveStarted_.exchange(true)) return;
@@ -2148,7 +2246,7 @@ void Demuxer::ensureScrubWorker() {
         std::lock_guard<std::mutex> lk(ioMtx_);
         if (scrub_) return;
     }
-    if (!localIO_) return;
+    if (!localIO_ || localIO_->fd < 0) return;
     if (!admitAuxWorker("scrub")) return;
     AuxWorkerReservation rsv{auxWorkers_, true};
     int fd = dup(localIO_->fd);
@@ -2389,8 +2487,15 @@ bool Demuxer::prefetchSeekNeighborhood(int64_t predictedUs, int count,
     return rangeCount > 0 && submitScrubRanges(ranges, rangeCount);
 }
 
+bool Demuxer::indexPrefetchWanted() const {
+    return localIO_ != nullptr &&
+           localIO_->fd >= 0 &&
+           !prefetchIssued_.load(std::memory_order_acquire) &&
+           !indexPrefetchBlocked_.load(std::memory_order_acquire);
+}
+
 void Demuxer::prefetchIndexRegionAsync() {
-    if (!localIO_) return;
+    if (!localIO_ || localIO_->fd < 0) return;
     if (indexPrefetchBlocked_.load(std::memory_order_acquire)) return;
     const uint64_t deferSeqAtEntry =
         prefetchDeferSeq_.load(std::memory_order_acquire);
@@ -2656,6 +2761,7 @@ void Demuxer::close() {
 
     publishAltVideoCandidates();
     publishTsPcrIdentities(true);
+    byteSource_.reset();
 }
 
 static int spInterruptCb(void* opaque) {
@@ -2745,7 +2851,18 @@ int Demuxer::analyzeInputOnce(size_t* pgsFilled) {
 }
 
 int Demuxer::open(const std::string& path, bool analyze) {
+    return openInternal(path, nullptr, analyze);
+}
+
+int Demuxer::open(std::shared_ptr<MediaByteSource> source, bool analyze) {
+    if (!source) return AVERROR(EINVAL);
+    const std::string hint = source->nameHint();
+    return openInternal(hint, std::move(source), analyze);
+}
+
+int Demuxer::openInternal(const std::string& path, std::shared_ptr<MediaByteSource> source, bool analyze) {
     close();
+    byteSource_ = std::move(source);
     abortIO_.store(false);
     openThread_.store(pthread_self(), std::memory_order_release);
     struct ClearOpenThread {
@@ -3132,7 +3249,9 @@ int Demuxer::openInputOnce(const std::string& path, int64_t skipInitialBytes, in
                         std::min<int64_t>(localIO_->size, 64ll * 1024 * 1024), 0);
     }
 
-    const std::string& probeUrl = (neutralProbeName_ && localIO_) ? neutralProbeUrl_ : path;
+    const std::string& probeUrl = (neutralProbeName_ && localIO_)
+        ? neutralProbeUrl_
+        : (byteSource_ ? byteSource_->nameHint() : path);
     int ret = avformat_open_input(&fmtCtx_, probeUrl.c_str(), nullptr, &opts);
     av_dict_free(&opts);
     if (spDebug()) {
@@ -4894,7 +5013,7 @@ bool Demuxer::withFileReader(const std::string& path, const std::function<void(c
     // independent of both AVIO and its worker. Do not adopt changed file data.
     const bool count = spDebug();
     const auto live = localIO_;
-    if (live && live->fd >= 0 && !onOpenThread()) {
+    if (live && (live->fd >= 0 || live->byteSource) && !onOpenThread()) {
 
         if (abortIO_.load()) return false;
         fn(abandonableReader(live, count ? &planIO_ : nullptr), live->size);
@@ -4909,13 +5028,24 @@ bool Demuxer::withFileReader(const std::string& path, const std::function<void(c
             if (abortIO_.load()) return AVERROR_EXIT;
             if (pos < 0 || n > static_cast<uint64_t>(INT64_MAX - pos)) return AVERROR(EINVAL);
             const int64_t t0 = count ? spNowUs() : 0;
-            const ssize_t got = ::pread(source->fd, buf, n, static_cast<off_t>(pos));
+            int64_t got = -1;
+            int savedErr = 0;
+            if (source->fd < 0 && source->byteSource) {
+                const ByteReadResult r = source->byteSource->readAt(pos, buf, n, &abortIO_);
+                got = r.bytes;
+                savedErr = r.err;
+            } else {
+                const ssize_t p = ::pread(source->fd, buf, n, static_cast<off_t>(pos));
+                got = p;
+                savedErr = p < 0 ? errno : 0;
+            }
             if (count) notePlanRead(got, spNowUs() - t0);
-            return got < 0 ? static_cast<int64_t>(AVERROR(errno)) : static_cast<int64_t>(got);
+            return got < 0 ? static_cast<int64_t>(AVERROR(savedErr)) : got;
         };
         fn(spOpenPlanCachedReader(std::move(reader)), source->size);
         return !abortIO_.load() && sourceOk();
     }
+    if (byteSource_ && byteSource_->nativeFd() < 0) return false;
     const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) return false;
     struct stat sb {};
@@ -5409,7 +5539,7 @@ std::shared_ptr<MkvContentScanJob> Demuxer::takeMkvContentScanJob() {
 }
 
 void Demuxer::mkvContentStartJob() {
-    if (mkvContent_.job || !mkvContent_.prepared || !localIO_ || growthActive()) return;
+    if (mkvContent_.job || !mkvContent_.prepared || !localIO_ || localIO_->fd < 0 || growthActive()) return;
     auto job = std::make_shared<MkvContentScanJob>();
     job->path = sourceCurrentPath();
     if (job->path.empty()) job->path = path_;
@@ -7496,7 +7626,7 @@ bool Demuxer::flacLastFrameEndSample(const uint8_t* streamInfo, size_t n, uint64
 }
 
 bool Demuxer::withLocalReader(const std::function<void(const spresil::Reader&, int64_t)>& fn) {
-    if (!localIO_ || localIO_->fd < 0 || localIO_->size <= 0) return withFileReader(path_, fn);
+    if (!localIO_ || (localIO_->fd < 0 && !localIO_->byteSource) || localIO_->size <= 0) return withFileReader(path_, fn);
     const bool count = spDebug();
     if (!onOpenThread()) {
 
@@ -7504,6 +7634,17 @@ bool Demuxer::withLocalReader(const std::function<void(const spresil::Reader&, i
         const std::shared_ptr<LocalFileIO> io = localIO_;
         fn(abandonableReader(io, count ? &laneIO_ : nullptr), io->size);
         return !abortIO_.load();
+    }
+    if (localIO_->fd < 0 && localIO_->byteSource) {
+        const auto bs = localIO_->byteSource;
+        const spresil::Reader reader = [this, bs, count](int64_t pos, uint8_t* buf, size_t n) -> int64_t {
+            const int64_t t0 = count ? spNowUs() : 0;
+            const ByteReadResult r = bs->readAt(pos, buf, n, &abortIO_);
+            if (count) noteIORead(laneIO_, r.bytes, spNowUs() - t0);
+            return r.bytes < 0 ? (int64_t)AVERROR(r.err) : r.bytes;
+        };
+        fn(reader, localIO_->size);
+        return true;
     }
     const int fd = localIO_->fd;
     const spresil::Reader reader = [this, fd, count](int64_t pos, uint8_t* buf, size_t n) -> int64_t {
@@ -7519,6 +7660,13 @@ bool Demuxer::withLocalReader(const std::function<void(const spresil::Reader&, i
 spresil::Reader Demuxer::localRawReader() {
     const std::shared_ptr<LocalFileIO> io = localIO_;
     if (!onOpenThread()) return abandonableReader(io, nullptr);
+    if (io->fd < 0 && io->byteSource) {
+        const auto bs = io->byteSource;
+        return [this, bs](int64_t pos, uint8_t* buf, size_t n) -> int64_t {
+            const ByteReadResult r = bs->readAt(pos, buf, n, &abortIO_);
+            return r.bytes < 0 ? (int64_t)AVERROR(r.err) : r.bytes;
+        };
+    }
     const int fd = io->fd;
     return [fd](int64_t pos, uint8_t* buf, size_t n) -> int64_t {
         const ssize_t got = ::pread(fd, buf, n, (off_t)pos);
