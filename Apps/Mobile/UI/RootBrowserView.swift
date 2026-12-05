@@ -24,6 +24,7 @@ private struct PhotoVideoTransferable: Transferable {
 struct RootBrowserView: View {
     let libraryStore: LocalLibraryStore
     let serverStore: ServerStore
+    let progressStore: PlaybackProgressStore
     @Binding var activePlayback: PlaybackRequest?
 
     @State private var bonjourBrowser = SmbBonjourBrowser()
@@ -79,7 +80,7 @@ struct RootBrowserView: View {
             }
         }
         .fullScreenCover(item: $activePlayback) { request in
-            PlayerScreenView(request: request) {
+            PlayerScreenView(request: request, progressStore: progressStore) {
                 activePlayback = nil
             }
         }
@@ -120,9 +121,15 @@ struct RootBrowserView: View {
                                         .font(.body)
                                         .foregroundStyle(.primary)
                                         .lineLimit(1)
-                                    Text(ByteCountFormatter.string(fromByteCount: item.size, countStyle: .file))
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
+                                    HStack(spacing: 8) {
+                                        Text(ByteCountFormatter.string(fromByteCount: item.size, countStyle: .file))
+                                        if let saved = progressStore.savedRecord(forLocalFilename: item.name) {
+                                            Text("上次看到 \(MobilePlayerController.formatTime(saved.position))")
+                                                .foregroundStyle(.tint)
+                                        }
+                                    }
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
                                 }
                             }
                             .padding(.vertical, 2)
@@ -130,7 +137,9 @@ struct RootBrowserView: View {
                     }
                     .onDelete { offsets in
                         for idx in offsets {
-                            libraryStore.delete(libraryStore.items[idx])
+                            let item = libraryStore.items[idx]
+                            progressStore.clearProgress(forLocalFilename: item.name)
+                            libraryStore.delete(item)
                         }
                     }
                 }

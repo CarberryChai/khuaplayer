@@ -45,19 +45,26 @@ final class MobilePlayerController: NSObject, SPPlayerCoreDelegate {
     private(set) var audioTracks: [MobileAudioTrack] = []
     private(set) var currentAudioTrackIndex: Int = -1
     private(set) var isScrubbing = false
+    private(set) var statusToast: String?
+
+    var isProgressMemoryEnabled: Bool { progressStore.isMemoryEnabled }
 
     @ObservationIgnored private let source: SPMediaSource
+    @ObservationIgnored private let progressStore: PlaybackProgressStore
     @ObservationIgnored private var core: SPPlayerCore?
     @ObservationIgnored private var displayEnvironment: SPIOSDisplayEnvironment?
     @ObservationIgnored private var lastCoarseSeekTime: CFAbsoluteTime = 0
+    @ObservationIgnored private var lastProgressSaveTime: CFAbsoluteTime = 0
+    @ObservationIgnored private var toastTask: Task<Void, Never>?
     @ObservationIgnored private var remoteCommandTargetsRegistered = false
 
     var isPlaying: Bool { state == .playing }
     var isOpening: Bool { state == .opening }
 
-    init(title: String, source: SPMediaSource) {
+    init(title: String, source: SPMediaSource, progressStore: PlaybackProgressStore) {
         self.title = title
         self.source = source
+        self.progressStore = progressStore
         super.init()
     }
 
@@ -76,14 +83,35 @@ final class MobilePlayerController: NSObject, SPPlayerCoreDelegate {
     func openSource() {
         guard let core else { return }
         errorMessage = nil
+        let resumeSec = progressStore.resumePosition(for: source)
         do {
-            try core.open(source)
+            if let resumeSec {
+                position = resumeSec
+                try core.open(source, startAt: resumeSec)
+                showToast("已从 \(Self.formatTime(resumeSec)) 继续播放")
+            } else {
+                try core.open(source)
+            }
         } catch {
             errorMessage = error.localizedDescription
         }
     }
 
+    func toggleProgressMemory() {
+        let next = !progressStore.isMemoryEnabled
+        progressStore.setMemoryEnabled(next)
+        if next {
+            persistProgress(force: true)
+            showToast("已开启进度记忆")
+        } else {
+            showToast("已关闭进度记忆")
+        }
+    }
+
     func togglePlayPause() {
+        if isPlaying {
+            persistProgress(force: true)
+        }
         core?.togglePlayPause()
     }
 
@@ -92,6 +120,7 @@ final class MobilePlayerController: NSObject, SPPlayerCoreDelegate {
     }
 
     func pause() {
+        persistProgress(force: true)
         core?.pause()
     }
 
@@ -99,6 +128,7 @@ final class MobilePlayerController: NSObject, SPPlayerCoreDelegate {
         let clamped = clampTime(position + deltaSeconds)
         position = clamped
         core?.seek(to: clamped, precise: false)
+        persistProgress(force: true)
         publishNowPlayingInfo()
     }
 
@@ -121,6 +151,7 @@ final class MobilePlayerController: NSObject, SPPlayerCoreDelegate {
         position = clamped
         isScrubbing = false
         core?.seek(to: clamped, precise: true)
+        persistProgress(force: true)
         publishNowPlayingInfo()
     }
 
@@ -155,10 +186,16 @@ final class MobilePlayerController: NSObject, SPPlayerCoreDelegate {
     }
 
     func handleSceneActiveChanged(_ isActive: Bool) {
+        if !isActive {
+            persistProgress(force: true)
+        }
         core?.setWindowVisibleForRendering(isActive)
     }
 
     func close() {
+        persistProgress(force: true)
+        toastTask?.cancel()
+        toastTask = nil
         UIApplication.shared.isIdleTimerDisabled = false
         unregisterRemoteCommands()
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
@@ -169,11 +206,28 @@ final class MobilePlayerController: NSObject, SPPlayerCoreDelegate {
         displayEnvironment = nil
     }
 
+    static func formatTime(_ seconds: Double) -> String {
+        guard seconds.isFinite && seconds >= 0 else { return "0:00" }
+        let total = Int(seconds.rounded(.down))
+        let h = total / 3600
+        let m = (total % 3600) / 60
+        let s = total % 60
+        if h > 0 {
+            return String(format: "%d:%02d:%02d", h, m, s)
+        }
+        return String(format: "%d:%02d", m, s)
+    }
+
     // MARK: - SPPlayerCoreDelegate
 
     func playerCore(_ core: SPPlayerCore, didChange state: SPPlayerState) {
         self.state = state
         UIApplication.shared.isIdleTimerDisabled = (state == .playing)
+        if state == .ended {
+            progressStore.clearProgress(for: source)
+        } else if state == .paused {
+            persistProgress(force: true)
+        }
         refreshTrackAndFormatMetadata()
         publishNowPlayingInfo()
     }
@@ -183,6 +237,9 @@ final class MobilePlayerController: NSObject, SPPlayerCoreDelegate {
             self.position = position
         }
         self.duration = duration
+        if !isScrubbing {
+            persistProgress(force: false)
+        }
         refreshTrackAndFormatMetadata()
         publishNowPlayingInfo()
     }
@@ -195,6 +252,28 @@ final class MobilePlayerController: NSObject, SPPlayerCoreDelegate {
     func playerCoreDidChangeXDRAvailability(_ core: SPPlayerCore) {
         xdrAvailable = core.xdrAvailable
         xdrEnabled = core.xdrEnabled
+    }
+
+    private func persistProgress(force: Bool) {
+        guard duration > 0, position.isFinite else { return }
+        let nearEnd = duration > 10.0 && position >= duration - 5.0
+        guard position >= 3.0 || nearEnd else { return }
+        let now = CFAbsoluteTimeGetCurrent()
+        if !force && !nearEnd && (now - lastProgressSaveTime < 2.0) {
+            return
+        }
+        lastProgressSaveTime = now
+        progressStore.recordProgress(for: source, position: position, duration: duration)
+    }
+
+    private func showToast(_ message: String) {
+        toastTask?.cancel()
+        statusToast = message
+        toastTask = Task {
+            try? await Task.sleep(for: .seconds(1.8))
+            guard !Task.isCancelled else { return }
+            statusToast = nil
+        }
     }
 
     private func refreshTrackAndFormatMetadata() {

@@ -71,11 +71,21 @@ final class LocalLibraryStore {
         let fm = FileManager.default
         try fm.createDirectory(at: documentsURL, withIntermediateDirectories: true)
 
+        let resolvedSrc = sourceURL.resolvingSymlinksInPath()
+        let resolvedDocs = documentsURL.resolvingSymlinksInPath()
+        if resolvedSrc.deletingLastPathComponent() == resolvedDocs,
+           fm.fileExists(atPath: resolvedSrc.path) {
+            refresh()
+            if let existing = items.first(where: { $0.url.resolvingSymlinksInPath() == resolvedSrc }) {
+                return existing
+            }
+        }
+
         let rawName = (preferredFilename?.isEmpty == false ? preferredFilename! : sourceURL.lastPathComponent)
         let safeName = rawName.isEmpty ? "video-\(Int(Date().timeIntervalSince1970)).mp4" : rawName
         let destURL = uniqueDestinationURL(for: safeName)
 
-        if sourceURL.standardizedFileURL != destURL.standardizedFileURL {
+        if resolvedSrc != destURL.resolvingSymlinksInPath() {
             try fm.copyItem(at: sourceURL, to: destURL)
         }
         refresh()

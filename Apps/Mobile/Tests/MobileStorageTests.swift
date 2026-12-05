@@ -94,4 +94,51 @@ final class MobileStorageTests: XCTestCase {
         XCTAssertNotNil(smb)
         XCTAssertTrue(smb?.isRemote == true)
     }
+
+    @MainActor
+    func testPlaybackProgressStoreLifecycleAndToggle() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("khua-progress-tests-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let suiteName = "khua-progress-suite-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let storeURL = tmpDir.appendingPathComponent("playback_progress.json")
+        let docsDir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
+        let docsFile = docsDir.appendingPathComponent("resume-test-\(UUID().uuidString).mp4")
+        let src = SPMediaSource.localFileURL(docsFile)
+
+        let store = PlaybackProgressStore(storageURL: storeURL, userDefaults: defaults)
+        XCTAssertTrue(store.isMemoryEnabled)
+        XCTAssertNil(store.resumePosition(for: src))
+
+        // Positions below 3s are ignored.
+        store.recordProgress(for: src, position: 2.0, duration: 120.0)
+        XCTAssertNil(store.resumePosition(for: src))
+
+        // Mid-playback progress persists and reloads.
+        store.recordProgress(for: src, position: 47.5, duration: 120.0)
+        XCTAssertEqual(store.resumePosition(for: src) ?? 0, 47.5, accuracy: 0.001)
+        XCTAssertEqual(store.savedRecord(forLocalFilename: docsFile.lastPathComponent)?.position ?? 0, 47.5, accuracy: 0.001)
+
+        let reloaded = PlaybackProgressStore(storageURL: storeURL, userDefaults: defaults)
+        XCTAssertEqual(reloaded.resumePosition(for: src) ?? 0, 47.5, accuracy: 0.001)
+
+        // Disabling memory suppresses resume and new writes without losing setting across reloads.
+        reloaded.setMemoryEnabled(false)
+        XCTAssertNil(reloaded.resumePosition(for: src))
+        reloaded.recordProgress(for: src, position: 80.0, duration: 120.0)
+        let reloadedDisabled = PlaybackProgressStore(storageURL: storeURL, userDefaults: defaults)
+        XCTAssertFalse(reloadedDisabled.isMemoryEnabled)
+        XCTAssertNil(reloadedDisabled.resumePosition(for: src))
+
+        // Re-enabling restores resume at last saved valid point; near-end clears entry.
+        reloadedDisabled.setMemoryEnabled(true)
+        XCTAssertEqual(reloadedDisabled.resumePosition(for: src) ?? 0, 47.5, accuracy: 0.001)
+        reloadedDisabled.recordProgress(for: src, position: 117.0, duration: 120.0)
+        XCTAssertNil(reloadedDisabled.resumePosition(for: src))
+    }
 }

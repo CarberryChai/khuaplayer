@@ -2,6 +2,7 @@ import SwiftUI
 
 struct PlayerScreenView: View {
     let request: PlaybackRequest
+    let progressStore: PlaybackProgressStore
     let onDismiss: () -> Void
 
     @Environment(\.scenePhase) private var scenePhase
@@ -9,16 +10,34 @@ struct PlayerScreenView: View {
     @State private var showHUD = true
     @State private var hideTask: Task<Void, Never>?
 
+    @State private var isSwipeSeeking = false
+    @State private var swipeStartPosition: Double = 0
+    @State private var swipeTargetPosition: Double = 0
+    @State private var swipeDeltaSeconds: Double = 0
+
     private let rates: [Double] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
 
-    init(request: PlaybackRequest, onDismiss: @escaping () -> Void) {
+    init(
+        request: PlaybackRequest,
+        progressStore: PlaybackProgressStore,
+        onDismiss: @escaping () -> Void
+    ) {
         self.request = request
+        self.progressStore = progressStore
         self.onDismiss = onDismiss
-        _controller = State(initialValue: MobilePlayerController(title: request.title, source: request.source))
+        _controller = State(
+            initialValue: MobilePlayerController(
+                title: request.title,
+                source: request.source,
+                progressStore: progressStore
+            )
+        )
     }
 
     var body: some View {
         GeometryReader { geo in
+            let isLandscape = geo.size.width > geo.size.height
+
             ZStack {
                 Color.black.ignoresSafeArea()
 
@@ -41,6 +60,7 @@ struct PlayerScreenView: View {
                         }
                         if showHUD { scheduleHUDAutoHide() }
                     }
+                    .gesture(horizontalSwipeSeekGesture(canvasWidth: geo.size.width))
 
                 if controller.isOpening {
                     ProgressView("Opening…")
@@ -50,17 +70,37 @@ struct PlayerScreenView: View {
                         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12))
                 }
 
+                if isSwipeSeeking {
+                    swipeSeekOverlay
+                }
+
                 if let errorMessage = controller.errorMessage {
                     errorOverlay(errorMessage)
                 }
 
                 if showHUD && controller.errorMessage == nil {
-                    hudOverlay
+                    hudOverlay(isLandscape: isLandscape)
                         .transition(.opacity)
+                }
+
+                if let toast = controller.statusToast, !isSwipeSeeking {
+                    VStack {
+                        Spacer()
+                        Text(toast)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(.black.opacity(0.68), in: Capsule())
+                            .padding(.bottom, showHUD ? (isLandscape ? 112 : 128) : 32)
+                    }
+                    .allowsHitTesting(false)
+                    .transition(.opacity)
                 }
             }
         }
         .statusBarHidden(!showHUD)
+        .environment(\.colorScheme, .dark)
         .onAppear {
             scheduleHUDAutoHide()
         }
@@ -69,23 +109,73 @@ struct PlayerScreenView: View {
         }
         .onDisappear {
             hideTask?.cancel()
+            MobileOrientationController.restoreBrowserDefault()
             controller.close()
         }
     }
 
-    private var hudOverlay: some View {
+    private func horizontalSwipeSeekGesture(canvasWidth: CGFloat) -> some Gesture {
+        DragGesture(minimumDistance: 20, coordinateSpace: .local)
+            .onChanged { value in
+                guard controller.duration > 0 else { return }
+                if !isSwipeSeeking {
+                    let dx = abs(value.translation.width)
+                    let dy = abs(value.translation.height)
+                    guard dx > 18, dx > dy * 1.2 else { return }
+                    isSwipeSeeking = true
+                    swipeStartPosition = controller.position
+                    hideTask?.cancel()
+                    controller.beginScrub()
+                }
+                let span = min(max(controller.duration * 0.25, 30.0), 120.0)
+                let delta = Double(value.translation.width / max(canvasWidth, 1)) * span
+                let target = min(max(0, swipeStartPosition + delta), controller.duration)
+                swipeTargetPosition = target
+                swipeDeltaSeconds = target - swipeStartPosition
+                controller.updateScrub(to: target)
+            }
+            .onEnded { _ in
+                guard isSwipeSeeking else { return }
+                let target = swipeTargetPosition
+                isSwipeSeeking = false
+                controller.endScrub(at: target)
+                if showHUD {
+                    scheduleHUDAutoHide()
+                }
+            }
+    }
+
+    private var swipeSeekOverlay: some View {
+        VStack(spacing: 6) {
+            HStack(spacing: 6) {
+                Image(systemName: swipeDeltaSeconds >= 0 ? "forward.fill" : "backward.fill")
+                    .font(.subheadline.weight(.semibold))
+                let sign = swipeDeltaSeconds >= 0 ? "+" : ""
+                Text("\(sign)\(Int(swipeDeltaSeconds.rounded()))s")
+                    .font(.headline.monospacedDigit())
+            }
+            Text("\(MobilePlayerController.formatTime(swipeTargetPosition)) / \(MobilePlayerController.formatTime(controller.duration))")
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.white.opacity(0.85))
+        }
+        .foregroundStyle(.white)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(.black.opacity(0.72), in: RoundedRectangle(cornerRadius: 12))
+        .allowsHitTesting(false)
+    }
+
+    private func hudOverlay(isLandscape: Bool) -> some View {
         VStack {
             topBar
             Spacer()
-            centerTransport
-            Spacer()
-            bottomScrubber
+            bottomControls(isLandscape: isLandscape)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
         .background(
             LinearGradient(
-                colors: [.black.opacity(0.65), .clear, .clear, .black.opacity(0.75)],
+                colors: [.black.opacity(0.65), .clear, .clear, .black.opacity(0.78)],
                 startPoint: .top,
                 endPoint: .bottom
             )
@@ -97,6 +187,7 @@ struct PlayerScreenView: View {
     private var topBar: some View {
         HStack(spacing: 12) {
             Button {
+                MobileOrientationController.restoreBrowserDefault()
                 onDismiss()
             } label: {
                 Image(systemName: "xmark")
@@ -201,39 +292,8 @@ struct PlayerScreenView: View {
         }
     }
 
-    private var centerTransport: some View {
-        HStack(spacing: 40) {
-            Button {
-                controller.seek(by: -10)
-                scheduleHUDAutoHide()
-            } label: {
-                Image(systemName: "gobackward.10")
-                    .font(.system(size: 30, weight: .medium))
-                    .foregroundStyle(.white)
-            }
-
-            Button {
-                controller.togglePlayPause()
-                scheduleHUDAutoHide()
-            } label: {
-                Image(systemName: controller.isPlaying ? "pause.circle.fill" : "play.circle.fill")
-                    .font(.system(size: 56))
-                    .foregroundStyle(.white)
-            }
-
-            Button {
-                controller.seek(by: 10)
-                scheduleHUDAutoHide()
-            } label: {
-                Image(systemName: "goforward.10")
-                    .font(.system(size: 30, weight: .medium))
-                    .foregroundStyle(.white)
-            }
-        }
-    }
-
-    private var bottomScrubber: some View {
-        VStack(spacing: 6) {
+    private func bottomControls(isLandscape: Bool) -> some View {
+        VStack(spacing: 8) {
             Slider(
                 value: Binding(
                     get: { controller.position },
@@ -253,14 +313,90 @@ struct PlayerScreenView: View {
             .tint(.white)
 
             HStack {
-                Text(formatDuration(controller.position))
+                Text(MobilePlayerController.formatTime(controller.position))
                 Spacer()
-                Text(formatDuration(controller.duration))
+                Text(MobilePlayerController.formatTime(controller.duration))
             }
             .font(.caption.monospacedDigit())
             .foregroundStyle(.white.opacity(0.85))
+
+            HStack(spacing: 12) {
+                Button {
+                    controller.toggleProgressMemory()
+                    scheduleHUDAutoHide()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "clock.arrow.circlepath")
+                            .font(.subheadline.weight(.semibold))
+                        Text("记忆")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .background(
+                        controller.isProgressMemoryEnabled
+                            ? Color.accentColor.opacity(0.85)
+                            : Color.white.opacity(0.16),
+                        in: Capsule()
+                    )
+                    .foregroundStyle(.white.opacity(controller.isProgressMemoryEnabled ? 1.0 : 0.72))
+                }
+                .accessibilityLabel(controller.isProgressMemoryEnabled ? "关闭播放进度记忆" : "开启播放进度记忆")
+
+                Spacer()
+
+                HStack(spacing: 24) {
+                    Button {
+                        controller.seek(by: -10)
+                        scheduleHUDAutoHide()
+                    } label: {
+                        Image(systemName: "gobackward.10")
+                            .font(.title2.weight(.medium))
+                            .foregroundStyle(.white)
+                            .frame(width: 40, height: 40)
+                    }
+                    .accessibilityLabel("Rewind 10 seconds")
+
+                    Button {
+                        controller.togglePlayPause()
+                        scheduleHUDAutoHide()
+                    } label: {
+                        Image(systemName: controller.isPlaying ? "pause.circle.fill" : "play.circle.fill")
+                            .font(.system(size: 42))
+                            .foregroundStyle(.white)
+                    }
+                    .accessibilityLabel(controller.isPlaying ? "Pause" : "Play")
+
+                    Button {
+                        controller.seek(by: 10)
+                        scheduleHUDAutoHide()
+                    } label: {
+                        Image(systemName: "goforward.10")
+                            .font(.title2.weight(.medium))
+                            .foregroundStyle(.white)
+                            .frame(width: 40, height: 40)
+                    }
+                    .accessibilityLabel("Forward 10 seconds")
+                }
+
+                Spacer()
+
+                Button {
+                    MobileOrientationController.setFullscreen(!isLandscape)
+                    scheduleHUDAutoHide()
+                } label: {
+                    Image(systemName: isLandscape
+                          ? "arrow.down.right.and.arrow.up.left"
+                          : "arrow.up.left.and.arrow.down.right")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 38, height: 38)
+                        .background(.white.opacity(0.16), in: Circle())
+                }
+                .accessibilityLabel(isLandscape ? "退出全屏" : "全屏")
+            }
         }
-        .padding(.bottom, 8)
+        .padding(.bottom, isLandscape ? 4 : 8)
     }
 
     private func errorOverlay(_ message: String) -> some View {
@@ -278,6 +414,7 @@ struct PlayerScreenView: View {
                 .padding(.horizontal, 24)
             HStack(spacing: 12) {
                 Button("Close", role: .cancel) {
+                    MobileOrientationController.restoreBrowserDefault()
                     onDismiss()
                 }
                 .buttonStyle(.bordered)
@@ -298,22 +435,12 @@ struct PlayerScreenView: View {
         hideTask?.cancel()
         hideTask = Task {
             try? await Task.sleep(for: .seconds(4))
-            guard !Task.isCancelled, controller.isPlaying, !controller.isScrubbing else { return }
+            guard !Task.isCancelled, controller.isPlaying, !controller.isScrubbing, !isSwipeSeeking else {
+                return
+            }
             withAnimation(.easeInOut(duration: 0.25)) {
                 showHUD = false
             }
         }
-    }
-
-    private func formatDuration(_ seconds: Double) -> String {
-        guard seconds.isFinite && seconds >= 0 else { return "0:00" }
-        let total = Int(seconds.rounded(.down))
-        let h = total / 3600
-        let m = (total % 3600) / 60
-        let s = total % 60
-        if h > 0 {
-            return String(format: "%d:%02d:%02d", h, m, s)
-        }
-        return String(format: "%d:%02d", m, s)
     }
 }
