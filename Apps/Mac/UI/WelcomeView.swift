@@ -133,7 +133,9 @@ final class WelcomeView: NSView {
             ctx.duration = 0.25
             setDefaultLink.animator().alphaValue = 0
         }, completionHandler: { [weak self] in
-            self?.setDefaultLink.isHidden = true
+            MainActor.assumeIsolated {
+                self?.setDefaultLink.isHidden = true
+            }
         })
     }
 
@@ -366,7 +368,9 @@ final class WelcomeView: NSView {
                 ctx.duration = 0.3
                 l.animator().alphaValue = 0
             }, completionHandler: {
-                l.removeFromSuperview()
+                MainActor.assumeIsolated {
+                    l.removeFromSuperview()
+                }
             })
             self?.transientNotice = nil
         }
@@ -376,11 +380,11 @@ final class WelcomeView: NSView {
         if let first = entries.first { onPlay?(first) }
     }
 
-    private static let prewarmLock = NSLock()
+    private nonisolated static let prewarmLock = NSLock()
     nonisolated(unsafe) private static var prewarmStore: (image: NSImage, scale: CGFloat)?
 
     nonisolated(unsafe) private static var prewarmIssued = false
-    private static let prewarmSignal = DispatchSemaphore(value: 0)
+    private nonisolated static let prewarmSignal = DispatchSemaphore(value: 0)
 
     static func prewarmTexture(scale: CGFloat, qos: DispatchQoS.QoSClass = .userInitiated) {
         let size = NSSize(width: panelWidth, height: contentSize.height)

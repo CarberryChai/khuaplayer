@@ -8,7 +8,7 @@ import AppKit
 // NSMenu.delegate is weak; process-level menus are handled here and session-level
 // menus are forwarded to the active PlayerViewController, which also becomes the
 // target for the generated items.
-final class MenuRouter: NSObject, NSMenuDelegate {
+@MainActor final class MenuRouter: NSObject, NSMenuDelegate {
 
     static func activePlayerVC() -> PlayerViewController? {
         if let vc = NSApp.keyWindow?.contentViewController as? PlayerViewController {

@@ -62,12 +62,14 @@ private final class DownloadRequest: NSObject, NSWindowDelegate {
     private func run(_ session: TranslationSession) async {
         guard !finished, operation == nil else { session.cancel(); return }
         self.session = session
+        // DownloadRequest owns this session; framework cancellation is the only concurrent operation.
+        nonisolated(unsafe) let s = session
         let operation = Task { @MainActor [self] in
             let error: NSError?
             do {
                 try Task.checkCancellation()
                 if cancelled { throw CancellationError() }
-                try await session.prepareTranslation()
+                try await s.prepareTranslation()
                 try Task.checkCancellation()
                 error = nil
             } catch let failure {

@@ -46,8 +46,10 @@ final class SPPlaybackNoticeView: NSView {
         transientText = text
         transientTimer?.invalidate()
         transientTimer = Timer.scheduledTimer(withTimeInterval: G.transientSeconds, repeats: false) { [weak self] _ in
-            self?.transientText = nil
-            self?.refresh()
+            MainActor.assumeIsolated {
+                self?.transientText = nil
+                self?.refresh()
+            }
         }
         refresh()
     }
@@ -91,8 +93,10 @@ final class SPPlaybackNoticeView: NSView {
                 ctx.duration = G.fade
                 animator().alphaValue = 0
             }, completionHandler: { [weak self] in
-                guard let self, self.currentText == nil else { return }
-                self.isHidden = true
+                MainActor.assumeIsolated {
+                    guard let self, self.currentText == nil else { return }
+                    self.isHidden = true
+                }
             })
         }
     }

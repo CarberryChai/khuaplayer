@@ -513,72 +513,87 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
         }
     }
 
+    private func reevaluateThumbSuspension() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let key = NSApp.keyWindow
+            self.core?.setTimelinePreviewSuspended(
+                key != nil && key !== self.view.window)
+        }
+    }
+
     private func installWindowObservers(_ win: NSWindow) {
         observerTokens.append(NotificationCenter.default.addObserver(
             forName: NSWindow.didChangeScreenNotification, object: win, queue: .main
         ) { [weak self] _ in
-            self?.core?.displayScreenChanged()
+            MainActor.assumeIsolated {
+                self?.core?.displayScreenChanged()
+            }
         })
 
-        let reevaluateThumbSuspension = { [weak self] in
-            DispatchQueue.main.async {
-                guard let self else { return }
-                let key = NSApp.keyWindow
-                self.core?.setTimelinePreviewSuspended(
-                    key != nil && key !== self.view.window)
-            }
-        }
         observerTokens.append(NotificationCenter.default.addObserver(
             forName: NSWindow.didBecomeKeyNotification, object: win, queue: .main
         ) { [weak self] _ in
-            reevaluateThumbSuspension()
+            MainActor.assumeIsolated {
+                self?.reevaluateThumbSuspension()
 
-            self?.core?.setWindowVisibleForRendering(true)
-            self?.runPendingDirectoryScanWhenFirstFramePresented()
+                self?.core?.setWindowVisibleForRendering(true)
+                self?.runPendingDirectoryScanWhenFirstFramePresented()
+            }
         })
         observerTokens.append(NotificationCenter.default.addObserver(
             forName: NSWindow.didResignKeyNotification, object: win, queue: .main
         ) { [weak self] _ in
-            self?.setMotionCompare(false)
-            self?.stopRepeat()
-            self?.endTurbo(reason: "resignKey")
-            reevaluateThumbSuspension()
+            MainActor.assumeIsolated {
+                self?.setMotionCompare(false)
+                self?.stopRepeat()
+                self?.endTurbo(reason: "resignKey")
+                self?.reevaluateThumbSuspension()
+            }
         })
 
         observerTokens.append(NotificationCenter.default.addObserver(
             forName: NSWindow.didChangeOcclusionStateNotification,
             object: win, queue: .main
-        ) { [weak self] note in
-            guard let self, let w = note.object as? NSWindow else { return }
-            let visible = w.occlusionState.contains(.visible)
-            self.core?.setWindowVisibleForRendering(visible)
-            if visible { self.runPendingDirectoryScanWhenFirstFramePresented() }
-            else { self.scheduleQuietOpenPanelPrewarm() }
+        ) { [weak self, weak win] _ in
+            MainActor.assumeIsolated {
+                guard let self, let w = win else { return }
+                let visible = w.occlusionState.contains(.visible)
+                self.core?.setWindowVisibleForRendering(visible)
+                if visible { self.runPendingDirectoryScanWhenFirstFramePresented() }
+                else { self.scheduleQuietOpenPanelPrewarm() }
+            }
         })
         observerTokens.append(NotificationCenter.default.addObserver(
             forName: NSWindow.didDeminiaturizeNotification, object: win, queue: .main
         ) { [weak self] _ in
-            self?.core?.setWindowVisibleForRendering(true)
-            self?.runPendingDirectoryScanWhenFirstFramePresented()
+            MainActor.assumeIsolated {
+                self?.core?.setWindowVisibleForRendering(true)
+                self?.runPendingDirectoryScanWhenFirstFramePresented()
+            }
         })
 
         observerTokens.append(NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification,
             object: nil, queue: .main
         ) { [weak self] _ in
-            self?.core?.displayScreenChanged()
+            MainActor.assumeIsolated {
+                self?.core?.displayScreenChanged()
+            }
         })
 
         observerTokens.append(NotificationCenter.default.addObserver(
             forName: .spRecentPlaysChanged, object: nil, queue: .main
         ) { [weak self] _ in
-            guard let self, let w = self.welcome, !w.isHidden else { return }
+            MainActor.assumeIsolated {
+                guard let self, let w = self.welcome, !w.isHidden else { return }
 
-            guard self.view.window?.isVisible == true else {
-                self.welcomeReloadPending = true
-                return
+                guard self.view.window?.isVisible == true else {
+                    self.welcomeReloadPending = true
+                    return
+                }
+                w.reload()
             }
-            w.reload()
         })
 
         core?.displayScreenChanged()
@@ -849,13 +864,15 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
             scrubTimer?.invalidate()
             pendingScrubTarget = target
             scrubTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: false) { [weak self] _ in
-                guard let self, self.core != nil else { return }
+                MainActor.assumeIsolated {
+                    guard let self, self.core != nil else { return }
 
-                guard let t = self.pendingScrubTarget else { return }
-                self.pendingScrubTarget = nil
-                self.scrubTimer = nil
-                self.lastCoarseSeekAt = ProcessInfo.processInfo.systemUptime
-                self.issueForegroundSeek(to: t, precise: false)
+                    guard let t = self.pendingScrubTarget else { return }
+                    self.pendingScrubTarget = nil
+                    self.scrubTimer = nil
+                    self.lastCoarseSeekAt = ProcessInfo.processInfo.systemUptime
+                    self.issueForegroundSeek(to: t, precise: false)
+                }
             }
         }
     }
@@ -1004,12 +1021,14 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
         hideControlsTimer?.invalidate()
         guard !Self.pinControls else { return }
         let timer = Timer.scheduledTimer(withTimeInterval: t, repeats: false) { [weak self] _ in
-            guard let self else { return }
-            let remain = self.hideDeadline - ProcessInfo.processInfo.systemUptime
-            if remain > 0.05 {
-                self.armHideTimer(after: remain)
-            } else {
-                self.hideControls()
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                let remain = self.hideDeadline - ProcessInfo.processInfo.systemUptime
+                if remain > 0.05 {
+                    self.armHideTimer(after: remain)
+                } else {
+                    self.hideControls()
+                }
             }
         }
         timer.tolerance = 0.5
@@ -1220,7 +1239,11 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
         NSAnimationContext.runAnimationGroup({ ctx in
             ctx.duration = 0.15
             v.animator().alphaValue = 0
-        }, completionHandler: { v.removeFromSuperview() })
+        }, completionHandler: {
+            MainActor.assumeIsolated {
+                v.removeFromSuperview()
+            }
+        })
     }
 
     private func layoutIdleHint() {
@@ -1504,7 +1527,7 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
                     self.welcome?.showTransientNotice(L("welcome.volumeUnavailable"))
                 } else {
                     if let grantedURL { spReleaseSecurityScopedGrant(grantedURL) }
-                    Self.resumeSaveQueue.async {
+                    Self.resumeSaveQueue.async { [weak self] in
                         RecentPlays.remove(path: path)
                         DispatchQueue.main.async { [weak self] in
                             self?.welcome?.reload()
@@ -1540,7 +1563,7 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
         if let pending = Self.pendingResumeByPath.removeValue(forKey: recordedPath) {
             Self.pendingResumeByPath[newPath] = pending
         }
-        Self.resumeSaveQueue.async {
+        Self.resumeSaveQueue.async { [weak self] in
             RecentPlays.rename(from: recordedPath, to: newPath, title: url.lastPathComponent)
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.recentOpenToken == token else {
@@ -1949,7 +1972,7 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
         let directory = snapshot.directory
         let capturedAt = snapshot.capturedAt
 
-        Self.directorySubtitleRankingQueue.async {
+        Self.directorySubtitleRankingQueue.async { [weak self] in
             let rankedNames = SPSubtitleAutoload.rankedMatches(
                 videoFileName: videoFileName,
                 candidates: subtitleFileNames,
@@ -3292,9 +3315,11 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
         } else {
             scrubTimer?.invalidate()
             scrubTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: false) { [weak self] _ in
-                guard let self, self.core != nil else { return }
-                self.lastCoarseSeekAt = ProcessInfo.processInfo.systemUptime
-                self.issueForegroundSeek(to: target, precise: false)
+                MainActor.assumeIsolated {
+                    guard let self, self.core != nil else { return }
+                    self.lastCoarseSeekAt = ProcessInfo.processInfo.systemUptime
+                    self.issueForegroundSeek(to: target, precise: false)
+                }
             }
         }
     }
@@ -3852,14 +3877,18 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
         repeatAction = action
         repeatNextInterval = nextInterval
         repeatTimer = Timer.scheduledTimer(withTimeInterval: initialDelay, repeats: false) { [weak self] _ in
-            guard let self else { return }
-            guard self.repeatNextInterval != nil else {
-                self.repeatTimer = Timer.scheduledTimer(withTimeInterval: repeatInterval, repeats: true) { [weak self] _ in
-                    self?.repeatAction?()
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                guard self.repeatNextInterval != nil else {
+                    self.repeatTimer = Timer.scheduledTimer(withTimeInterval: repeatInterval, repeats: true) { [weak self] _ in
+                        MainActor.assumeIsolated {
+                            self?.repeatAction?()
+                        }
+                    }
+                    return
                 }
-                return
+                self.runSelfSchedulingRepeat(ownerKeyCode: ownerKeyCode)
             }
-            self.runSelfSchedulingRepeat(ownerKeyCode: ownerKeyCode)
         }
     }
 
@@ -3870,7 +3899,9 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
         repeatTimer?.invalidate()
         repeatTimer = Timer.scheduledTimer(withTimeInterval: max(0, nextInterval()),
                                            repeats: false) { [weak self] _ in
-            self?.runSelfSchedulingRepeat(ownerKeyCode: ownerKeyCode)
+            MainActor.assumeIsolated {
+                self?.runSelfSchedulingRepeat(ownerKeyCode: ownerKeyCode)
+            }
         }
     }
 
@@ -4019,9 +4050,11 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
                 turboTimer?.invalidate()
                 turboTimer = Timer.scheduledTimer(withTimeInterval: SPTurboSpeed.holdThreshold,
                                                   repeats: false) { [weak self] _ in
-                    guard let self else { return }
-                    self.turboTimer = nil
-                    self.applyTurbo(self.turbo.thresholdFired(), reason: "threshold")
+                    MainActor.assumeIsolated {
+                        guard let self else { return }
+                        self.turboTimer = nil
+                        self.applyTurbo(self.turbo.thresholdFired(), reason: "threshold")
+                    }
                 }
                 chrome?.setTurboPhase(.charging)
                 turboHUDView().beginCharge(targetRate: turbo.turboRate)
@@ -4169,12 +4202,14 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
         let mediaDirectory = (fp as NSString).deletingLastPathComponent
 
         core.captureScreenshotPNG { [weak self] png in
-            guard let self else { return }
-            guard let png else {
-                self.noteScreenshotResult(ok: false, path: "")
-                return
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                guard let png else {
+                    self.noteScreenshotResult(ok: false, path: "")
+                    return
+                }
+                self.saveScreenshot(png, baseName: baseName, mediaDirectory: mediaDirectory)
             }
-            self.saveScreenshot(png, baseName: baseName, mediaDirectory: mediaDirectory)
         }
     }
 
@@ -4196,12 +4231,13 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
         }
 #else
 
-        var directories = [mediaDirectory]
+        var candidateDirectories = [mediaDirectory]
         if let pictures = FileManager.default.urls(for: .picturesDirectory,
                                                    in: .userDomainMask).first?.path,
            pictures != mediaDirectory {
-            directories.append(pictures)
+            candidateDirectories.append(pictures)
         }
+        let directories = candidateDirectories
         DispatchQueue.global(qos: .utility).async { [weak self] in
 
             var saved: String?
@@ -4582,12 +4618,15 @@ extension PlayerViewController {
         guard let ctx = captionsMediaContext() else { return }
         captionsAutomationFired = true
         for part in spec.split(separator: ";").map({ String($0).trimmingCharacters(in: .whitespaces) }) where !part.isEmpty {
-            var item = part
-            var delay = 0.0
-            if item.hasPrefix("+"), let colon = item.firstIndex(of: ":"),
-               let secs = Double(item[item.index(after: item.startIndex)..<colon]) {
+            let item: String
+            let delay: Double
+            if part.hasPrefix("+"), let colon = part.firstIndex(of: ":"),
+               let secs = Double(part[part.index(after: part.startIndex)..<colon]) {
                 delay = secs
-                item = String(item[item.index(after: colon)...])
+                item = String(part[part.index(after: colon)...])
+            } else {
+                delay = 0.0
+                item = part
             }
             if delay <= 0 {
                 captionsController().startAutomation(context: ctx, spec: item)

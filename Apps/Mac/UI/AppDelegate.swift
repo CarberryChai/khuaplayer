@@ -1,6 +1,6 @@
 import AppKit
 
-final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
+@MainActor final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     // One window owns each media session. Closing a non-final window destroys
     // it; closing the final window keeps a hidden welcome window for Dock reopen.
     // After launch the registry therefore remains nonempty.
@@ -17,15 +17,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     private var reopenTestUseMouse = false
 #endif
 
-    @MainActor private func makeWindowController(deferCore: Bool = false,
-                                                 mediaSize: Bool = false) -> PlayerWindowController {
+    private func makeWindowController(deferCore: Bool = false,
+                                      mediaSize: Bool = false) -> PlayerWindowController {
         let wc = PlayerWindowController(deferCore: deferCore, mediaSize: mediaSize)
         wc.onWillClose = { [weak self] wc in self?.windowControllerWillClose(wc) }
         windowControllers.append(wc)
         return wc
     }
 
-    @MainActor private func windowControllerWillClose(_ wc: PlayerWindowController) {
+    private func windowControllerWillClose(_ wc: PlayerWindowController) {
         let isLast = windowControllers.count <= 1
         wc.playerViewController.handleWindowClose(destroyingWindow: !isLast)
         if isLast, #available(macOS 26.0, *), let notice = CaptionTaskCenter.shared.backgroundNotice {
@@ -42,19 +42,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         DispatchQueue.main.async { _ = wc }
     }
 
-    @MainActor @objc func generateCaptionsAction(_ sender: Any?) {
+    @objc func generateCaptionsAction(_ sender: Any?) {
         guard #available(macOS 26.0, *), let t = CaptionTaskCenter.shared.backgroundTask else { return }
         if t.isFinished && !t.isRetryingSave { CaptionTaskCenter.shared.presentSaveRecovery(for: t, in: nil) }
         else { CaptionTaskCenter.shared.presentStatusDialog(for: t, in: nil) }
     }
 
 #if !SP_APP_STORE
-    @MainActor @objc func sendToiPhoneViaUSBAction(_ sender: Any?) {
+    @objc func sendToiPhoneViaUSBAction(_ sender: Any?) {
         USBMobileSenderController.shared.presentSendPanel()
     }
 #endif
 
-    @MainActor func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
         if menuItem.action == #selector(generateCaptionsAction(_:)) {
             guard #available(macOS 26.0, *) else { return false }
             menuItem.title = CaptionTaskCenter.shared.menuTitle(forMedia: nil)
@@ -63,14 +63,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         return true
     }
 
-    @MainActor @objc func showAboutPanelAction(_ sender: Any?) {
+    @objc func showAboutPanelAction(_ sender: Any?) {
         // The full product name can differ from the short Dock and Finder name.
         let productName = Bundle.main.object(forInfoDictionaryKey: "SPProductName") as? String
             ?? L("app.displayName")
         NSApp.orderFrontStandardAboutPanel(options: [.applicationName: productName])
     }
 
-    @MainActor @objc func openDocumentAction(_ sender: Any?) {
+    @objc func openDocumentAction(_ sender: Any?) {
         let wc = windowControllers.first { $0.window?.isKeyWindow ?? false }
             ?? windowControllers.first { $0.window?.isMainWindow ?? false }
             ?? windowControllers.first
@@ -84,12 +84,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
     /// Duplicate-open lookup: standardized media path to its existing window.
     /// The small window registry is scanned directly, avoiding duplicate state.
-    @MainActor func windowController(forOpenPath path: String) -> PlayerWindowController? {
+    func windowController(forOpenPath path: String) -> PlayerWindowController? {
         windowControllers.first { $0.playerViewController.openMediaPath == path }
     }
 
     @discardableResult
-    @MainActor private func openInWindow(url: URL) -> PlayerWindowController {
+    private func openInWindow(url: URL) -> PlayerWindowController {
         let std = url.standardizedFileURL.path
         if let existing = windowController(forOpenPath: std) {
 
@@ -138,7 +138,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     /// instead of creating media windows. Prefer the last media window from the
     /// same batch, then the key/main/any media window; only a process with no
     /// media session falls back to the idle hub and its existing prompt.
-    @MainActor private func openURLBatch(_ urls: [URL]) {
+    private func openURLBatch(_ urls: [URL]) {
         let subs = urls.filter { SPSubtitleAutoload.isSubtitleFile($0) }
         let media = urls.filter { !SPSubtitleAutoload.isSubtitleFile($0) }
         var lastMediaWC: PlayerWindowController?
@@ -327,7 +327,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         return menu
     }
 
-    @MainActor @objc private func dockRecentPlayAction(_ sender: NSMenuItem) {
+    @objc private func dockRecentPlayAction(_ sender: NSMenuItem) {
         guard let path = sender.representedObject as? String else { return }
 
         let wc = windowControllers.first { $0.window?.isKeyWindow ?? false }
@@ -344,7 +344,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         return nil
     }
 
-    @MainActor func discardAllReusableOpenPanels() {
+    func discardAllReusableOpenPanels() {
         for wc in windowControllers {
             wc.playerViewController.discardReusableOpenPanel()
         }
@@ -372,7 +372,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     }
 
     // Local, self-contained privacy summary. Deliberately has no external URL.
-    @MainActor @objc func privacyPolicyAction(_ sender: NSMenuItem) {
+    @objc func privacyPolicyAction(_ sender: NSMenuItem) {
         let alert = NSAlert()
         alert.alertStyle = .informational
         alert.messageText = L("privacy.summary.title")
@@ -393,27 +393,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     // ── Software updates (configured non-App-Store builds only) ─────────
 #if !SP_APP_STORE
     @objc func checkForUpdatesAction(_ sender: Any?) {
-        // Menu actions run on the main thread; enter the actor explicitly.
-        MainActor.assumeIsolated { SPSoftwareUpdater.checkForUpdates() }
+        SPSoftwareUpdater.checkForUpdates()
     }
 
     // Automatic-update toggle; menuNeedsUpdate refreshes its checkmark.
     @objc func toggleAutoUpdateAction(_ sender: NSMenuItem) {
-        MainActor.assumeIsolated {
-            SPSoftwareUpdater.setAutomaticChecks(
-                !SPSoftwareUpdater.automaticChecksEnabled)
-        }
+        SPSoftwareUpdater.setAutomaticChecks(
+            !SPSoftwareUpdater.automaticChecksEnabled)
     }
 #endif
 
 #if !SP_APP_STORE
     // ── Set as Default Player (direct distribution only) ─────────────────
     @objc func defaultPlayerAction(_ sender: NSMenuItem) {
-        // Capture only the window before entering the isolated closure.
-        let window = sheetHostWindow
-        MainActor.assumeIsolated {
-            SPDefaultPlayer.presentDialog(over: window)
-        }
+        SPDefaultPlayer.presentDialog(over: sheetHostWindow)
     }
 #endif
 
@@ -422,10 +415,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         SPTurboSettings.isEnabled = enabled
         guard !enabled else { return }
 
-        let controllers = windowControllers
-        MainActor.assumeIsolated {
-            for wc in controllers { wc.playerViewController.endTurboForSettingsChange() }
-        }
+        for wc in windowControllers { wc.playerViewController.endTurboForSettingsChange() }
     }
 
     @objc func turboRateAction(_ sender: NSMenuItem) {
@@ -439,7 +429,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         SPTimelineStyleSettings.style = style
     }
 
-    @MainActor @objc func playbackModeAction(_ sender: NSMenuItem) {
+    @objc func playbackModeAction(_ sender: NSMenuItem) {
         guard let mode = SPPlaybackMode(rawValue: sender.tag) else { return }
         SPPlaybackModeSettings.mode = mode
     }
@@ -501,7 +491,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
 // Internal-build launch test hooks are isolated from production launch
 // orchestration. Public and App Store builds compile both installers as empty.
-@MainActor private extension AppDelegate {
+private extension AppDelegate {
     func installLaunchTestHooks() {
 #if SP_INTERNAL_BUILD && !SP_APP_STORE
     // Headless file-association test hook: SP_SETDEFAULT_TEST=ext,...
@@ -527,7 +517,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             }
         }
         reopenTestClickDelay = clickSec
-        let preparePanel: () -> Void = { [weak self] in
+        let preparePanel: @MainActor @Sendable () -> Void = { [weak self] in
             guard wantPanel, let wc = self?.windowControllers.first else { return }
             let t0 = CFAbsoluteTimeGetCurrent()
             wc.playerViewController.prepareOpenPanelForReopenTest(directory: panelDir)

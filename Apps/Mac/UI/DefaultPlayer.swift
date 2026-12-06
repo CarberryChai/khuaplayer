@@ -362,7 +362,7 @@ enum SPDefaultPlayer {
         columns.spacing = 24
 
         // Preset buttons apply either the recommended set or every format.
-        final class SelectionRelay: NSObject {
+        @MainActor final class SelectionRelay: NSObject {
             var boxes: [NSButton] = []
             var recommendedStates: [Bool] = []
             @objc func selectRecommended(_ sender: Any?) {
@@ -444,35 +444,25 @@ enum SPDefaultPlayer {
         }
         let pending = types.sorted { $0.key < $1.key }.map(\.value)
         let appURL = Bundle.main.bundleURL
-        func applyNext(index: Int, ok: Int, failed: Int) {
-            guard index < pending.count else {
-                completion(ok, failed)
-                return
-            }
-            let type = pending[index]
-            let identifier = type.identifier
-            NSWorkspace.shared.setDefaultApplication(
-                at: appURL, toOpen: type
-            ) { error in
-                let errorDescription = error?.localizedDescription
-                DispatchQueue.main.async {
-                    MainActor.assumeIsolated {
-                        if let errorDescription {
-                            NSLog("[DefaultPlayer] %@ failed: %@",
-                                  identifier, errorDescription)
-                            applyNext(index: index + 1,
-                                      ok: ok,
-                                      failed: failed + 1)
-                        } else {
-                            applyNext(index: index + 1,
-                                      ok: ok + 1,
-                                      failed: failed)
-                        }
-                    }
+        guard !pending.isEmpty else {
+            completion(0, unresolved)
+            return
+        }
+        Task { @MainActor in
+            var ok = 0
+            var failed = unresolved
+            for type in pending {
+                do {
+                    try await NSWorkspace.shared.setDefaultApplication(at: appURL, toOpen: type)
+                    ok += 1
+                } catch {
+                    NSLog("[DefaultPlayer] %@ failed: %@",
+                          type.identifier, error.localizedDescription)
+                    failed += 1
                 }
             }
+            completion(ok, failed)
         }
-        applyNext(index: 0, ok: 0, failed: unresolved)
     }
 
 #if !SP_APP_STORE

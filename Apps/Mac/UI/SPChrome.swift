@@ -3053,15 +3053,17 @@ final class SPChromeView: NSView, PlayerChromePresenting {
             ctx.duration = 0.22
             animator().alphaValue = 0
         }, completionHandler: { [weak self] in
-            guard let self, self.alphaValue == 0 else { return }
-            self.isHidden = true
+            MainActor.assumeIsolated {
+                guard let self, self.alphaValue == 0 else { return }
+                self.isHidden = true
 #if !SP_APP_STORE
-            if Self.audit, let root = self.superview?.layer {
-                let names = (root.sublayers ?? []).filter { !$0.isHidden }
-                    .map { String(describing: type(of: $0)) }
-                NSLog("[UI审计] chrome 隐藏后可见层: %@", names.joined(separator: ", "))
-            }
+                if Self.audit, let root = self.superview?.layer {
+                    let names = (root.sublayers ?? []).filter { !$0.isHidden }
+                        .map { String(describing: type(of: $0)) }
+                    NSLog("[UI审计] chrome 隐藏后可见层: %@", names.joined(separator: ", "))
+                }
 #endif
+            }
         })
     }
 

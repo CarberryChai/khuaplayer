@@ -279,8 +279,10 @@ final class SPPlaylistDrawerView: NSView, NSTableViewDataSource, NSTableViewDele
                     ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
                     animator().frame = hiddenFrame
                 }, completionHandler: { [weak self] in
-                    guard let self, self.animationToken == token, !self.isOpen else { return }
-                    self.isHidden = true
+                    MainActor.assumeIsolated {
+                        guard let self, self.animationToken == token, !self.isOpen else { return }
+                        self.isHidden = true
+                    }
                 })
             } else {
                 frame = hiddenFrame

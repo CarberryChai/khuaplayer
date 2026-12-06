@@ -1,6 +1,6 @@
 import AppKit
 
-enum MainMenuBuilder {
+@MainActor enum MainMenuBuilder {
 
     static func build(trackMenuDelegate: NSMenuDelegate? = nil) -> NSMenu {
         let mainMenu = NSMenu()

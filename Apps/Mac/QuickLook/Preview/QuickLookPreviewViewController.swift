@@ -133,7 +133,7 @@ final class QuickLookPreviewViewController: NSViewController, @preconcurrency QL
 
         let probeToken = SPProbeCancellationToken()
         displaySizeProbeToken = probeToken
-        DispatchQueue.global(qos: .userInitiated).async {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
 
             let scoped = url.startAccessingSecurityScopedResource()
             defer {
