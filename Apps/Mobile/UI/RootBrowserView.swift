@@ -1,3 +1,4 @@
+import Photos
 import PhotosUI
 import SwiftUI
 import UniformTypeIdentifiers
@@ -25,12 +26,15 @@ struct RootBrowserView: View {
     let libraryStore: LocalLibraryStore
     let serverStore: ServerStore
     let progressStore: PlaybackProgressStore
+    let appLockController: AppLockController
     @Binding var activePlayback: PlaybackRequest?
 
     @State private var bonjourBrowser = SmbBonjourBrowser()
     @State private var showFileImporter = false
     @State private var showPhotosPicker = false
     @State private var selectedPhotoItem: PhotosPickerItem?
+    @State private var pendingDeletePhotoAssetID: String?
+    @State private var showUSBTransferSheet = false
     @State private var showConnectSheet = false
     @State private var prefilledHost = ""
     @State private var prefilledName = ""
@@ -48,6 +52,16 @@ struct RootBrowserView: View {
                 .tabItem {
                     Label("Servers", systemImage: "server.rack")
                 }
+
+            SettingsView(
+                libraryStore: libraryStore,
+                appLockController: appLockController
+            ) {
+                showUSBTransferSheet = true
+            }
+            .tabItem {
+                Label("设置", systemImage: "gearshape")
+            }
         }
         .fileImporter(
             isPresented: $showFileImporter,
@@ -59,7 +73,8 @@ struct RootBrowserView: View {
         .photosPicker(
             isPresented: $showPhotosPicker,
             selection: $selectedPhotoItem,
-            matching: .videos
+            matching: .videos,
+            photoLibrary: .shared()
         )
         .onChange(of: selectedPhotoItem) { _, newItem in
             guard let newItem else { return }
@@ -79,10 +94,41 @@ struct RootBrowserView: View {
                 activePlayback = PlaybackRequest(title: title, source: source)
             }
         }
+        .sheet(isPresented: $showUSBTransferSheet) {
+            USBTransferSheet(
+                libraryStore: libraryStore,
+                appLockController: appLockController
+            )
+        }
         .fullScreenCover(item: $activePlayback) { request in
-            PlayerScreenView(request: request, progressStore: progressStore) {
+            PlayerScreenView(
+                request: request,
+                progressStore: progressStore,
+                appLockController: appLockController
+            ) {
                 activePlayback = nil
             }
+        }
+        .alert(
+            "已导入私密库",
+            isPresented: Binding(
+                get: { pendingDeletePhotoAssetID != nil },
+                set: { if !$0 { pendingDeletePhotoAssetID = nil } }
+            )
+        ) {
+            Button("删除原视频", role: .destructive) {
+                if let assetID = pendingDeletePhotoAssetID {
+                    pendingDeletePhotoAssetID = nil
+                    Task {
+                        await deleteOriginalPhotoAsset(localIdentifier: assetID)
+                    }
+                }
+            }
+            Button("保留", role: .cancel) {
+                pendingDeletePhotoAssetID = nil
+            }
+        } message: {
+            Text("是否同时从系统「照片」中删除原视频？")
         }
         .alert("Import Failed", isPresented: Binding(
             get: { importError != nil },
@@ -101,7 +147,7 @@ struct RootBrowserView: View {
                     ContentUnavailableView(
                         "No Local Media",
                         systemImage: "film",
-                        description: Text("Import videos from Files or Photos, or copy files into Khua via the Files app.")
+                        description: Text("可从相册、文件或通过 Mac 数据线导入私密视频。")
                     )
                     .listRowBackground(Color.clear)
                 } else {
@@ -121,15 +167,9 @@ struct RootBrowserView: View {
                                         .font(.body)
                                         .foregroundStyle(.primary)
                                         .lineLimit(1)
-                                    HStack(spacing: 8) {
-                                        Text(ByteCountFormatter.string(fromByteCount: item.size, countStyle: .file))
-                                        if let saved = progressStore.savedRecord(forLocalFilename: item.name) {
-                                            Text("上次看到 \(MobilePlayerController.formatTime(saved.position))")
-                                                .foregroundStyle(.tint)
-                                        }
-                                    }
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
+                                    Text(ByteCountFormatter.string(fromByteCount: item.size, countStyle: .file))
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
                                 }
                             }
                             .padding(.vertical, 2)
@@ -159,14 +199,19 @@ struct RootBrowserView: View {
 
                     Menu {
                         Button {
-                            showFileImporter = true
-                        } label: {
-                            Label("Import from Files", systemImage: "folder")
-                        }
-                        Button {
                             showPhotosPicker = true
                         } label: {
-                            Label("Import from Photos", systemImage: "photo.on.rectangle")
+                            Label("从相册导入", systemImage: "photo.on.rectangle")
+                        }
+                        Button {
+                            showFileImporter = true
+                        } label: {
+                            Label("从文件导入", systemImage: "folder")
+                        }
+                        Button {
+                            showUSBTransferSheet = true
+                        } label: {
+                            Label("从 Mac 数据线导入", systemImage: "cable.connector")
                         }
                     } label: {
                         Image(systemName: "plus")
@@ -304,13 +349,35 @@ struct RootBrowserView: View {
     }
 
     private func importFromPhotos(_ item: PhotosPickerItem) async {
+        let assetID = item.itemIdentifier
         defer { selectedPhotoItem = nil }
         do {
             guard let transferred = try await item.loadTransferable(type: PhotoVideoTransferable.self) else {
                 return
             }
-            _ = try libraryStore.importCopy(from: transferred.tempURL)
-            try? FileManager.default.removeItem(at: transferred.tempURL)
+            _ = try libraryStore.ingestMove(from: transferred.tempURL)
+            if let assetID {
+                pendingDeletePhotoAssetID = assetID
+            }
+        } catch {
+            importError = error.localizedDescription
+        }
+    }
+
+    private func deleteOriginalPhotoAsset(localIdentifier: String) async {
+        let status = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
+        guard status == .authorized || status == .limited else {
+            importError = "未获得「照片」删除权限，原视频仍保留在系统相册中。"
+            return
+        }
+
+        let assets = PHAsset.fetchAssets(withLocalIdentifiers: [localIdentifier], options: nil)
+        guard assets.count > 0 else { return }
+
+        do {
+            try await PHPhotoLibrary.shared().performChanges {
+                PHAssetChangeRequest.deleteAssets(assets)
+            }
         } catch {
             importError = error.localizedDescription
         }

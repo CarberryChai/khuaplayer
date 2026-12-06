@@ -3,6 +3,7 @@ import SwiftUI
 struct PlayerScreenView: View {
     let request: PlaybackRequest
     let progressStore: PlaybackProgressStore
+    let appLockController: AppLockController
     let onDismiss: () -> Void
 
     @Environment(\.scenePhase) private var scenePhase
@@ -20,16 +21,19 @@ struct PlayerScreenView: View {
     init(
         request: PlaybackRequest,
         progressStore: PlaybackProgressStore,
+        appLockController: AppLockController,
         onDismiss: @escaping () -> Void
     ) {
         self.request = request
         self.progressStore = progressStore
+        self.appLockController = appLockController
         self.onDismiss = onDismiss
         _controller = State(
             initialValue: MobilePlayerController(
                 title: request.title,
                 source: request.source,
-                progressStore: progressStore
+                progressStore: progressStore,
+                appLockController: appLockController
             )
         )
     }
@@ -82,21 +86,6 @@ struct PlayerScreenView: View {
                     hudOverlay(isLandscape: isLandscape)
                         .transition(.opacity)
                 }
-
-                if let toast = controller.statusToast, !isSwipeSeeking {
-                    VStack {
-                        Spacer()
-                        Text(toast)
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                            .background(.black.opacity(0.68), in: Capsule())
-                            .padding(.bottom, showHUD ? (isLandscape ? 112 : 128) : 32)
-                    }
-                    .allowsHitTesting(false)
-                    .transition(.opacity)
-                }
             }
         }
         .statusBarHidden(!showHUD)
@@ -105,7 +94,15 @@ struct PlayerScreenView: View {
             scheduleHUDAutoHide()
         }
         .onChange(of: scenePhase) { _, phase in
-            controller.handleSceneActiveChanged(phase == .active)
+            controller.handleScenePhaseChanged(phase)
+        }
+        .onChange(of: appLockController.isLocked) { _, locked in
+            if locked {
+                controller.handleScreenLockedOrBackgrounded()
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataWillBecomeUnavailableNotification)) { _ in
+            controller.handleScreenLockedOrBackgrounded()
         }
         .onDisappear {
             hideTask?.cancel()
@@ -321,27 +318,8 @@ struct PlayerScreenView: View {
             .foregroundStyle(.white.opacity(0.85))
 
             HStack(spacing: 12) {
-                Button {
-                    controller.toggleProgressMemory()
-                    scheduleHUDAutoHide()
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "clock.arrow.circlepath")
-                            .font(.subheadline.weight(.semibold))
-                        Text("记忆")
-                            .font(.caption.weight(.semibold))
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 7)
-                    .background(
-                        controller.isProgressMemoryEnabled
-                            ? Color.accentColor.opacity(0.85)
-                            : Color.white.opacity(0.16),
-                        in: Capsule()
-                    )
-                    .foregroundStyle(.white.opacity(controller.isProgressMemoryEnabled ? 1.0 : 0.72))
-                }
-                .accessibilityLabel(controller.isProgressMemoryEnabled ? "关闭播放进度记忆" : "开启播放进度记忆")
+                Color.clear
+                    .frame(width: 38, height: 38)
 
                 Spacer()
 

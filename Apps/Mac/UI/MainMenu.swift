@@ -84,6 +84,15 @@ enum MainMenuBuilder {
         recentMenu.delegate = trackMenuDelegate
         recentItem.submenu = recentMenu
         fileMenu.addItem(recentItem)
+#if !SP_APP_STORE
+        fileMenu.addItem(.separator())
+        let usbTitle = (AppLanguage.effectiveLanguage(for: AppLanguage.current)?.hasPrefix("zh") == true)
+            ? "通过数据线发送到 iPhone…"
+            : "Send to iPhone via USB…"
+        fileMenu.addItem(withTitle: usbTitle,
+                         action: #selector(AppDelegate.sendToiPhoneViaUSBAction(_:)),
+                         keyEquivalent: "")
+#endif
         fileMenu.addItem(.separator())
         fileMenu.addItem(withTitle: L("menu.closeWindow"), action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
 

@@ -64,11 +64,14 @@ enum MobileOrientationController {
 @main
 struct KhuaMobileApp: App {
     @UIApplicationDelegateAdaptor(KhuaMobileAppDelegate.self) private var appDelegate
+    @Environment(\.scenePhase) private var scenePhase
 
     @State private var libraryStore = LocalLibraryStore()
     @State private var serverStore = ServerStore()
     @State private var progressStore = PlaybackProgressStore()
+    @State private var appLockController = AppLockController()
     @State private var activePlayback: PlaybackRequest?
+    @State private var pendingIncomingURL: URL?
 
     init() {
         SPPrewarmMetalDevice()
@@ -77,14 +80,86 @@ struct KhuaMobileApp: App {
 
     var body: some Scene {
         WindowGroup {
-            RootBrowserView(
-                libraryStore: libraryStore,
-                serverStore: serverStore,
-                progressStore: progressStore,
-                activePlayback: $activePlayback
-            )
+            ZStack {
+                RootBrowserView(
+                    libraryStore: libraryStore,
+                    serverStore: serverStore,
+                    progressStore: progressStore,
+                    appLockController: appLockController,
+                    activePlayback: $activePlayback
+                )
+
+                if appLockController.isLocked || appLockController.isPrivacyCurtainVisible {
+                    privacyLockOverlay
+                        .transition(.opacity)
+                        .zIndex(100)
+                }
+            }
+            .onAppear {
+                if appLockController.isLocked {
+                    Task {
+                        await appLockController.unlock()
+                    }
+                }
+            }
+            .onChange(of: scenePhase) { _, newPhase in
+                appLockController.handleScenePhaseChange(newPhase)
+            }
+            .onChange(of: appLockController.isLocked) { _, locked in
+                if !locked, let pending = pendingIncomingURL {
+                    pendingIncomingURL = nil
+                    handleIncomingURL(pending)
+                }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataWillBecomeUnavailableNotification)) { _ in
+                appLockController.handleProtectedDataWillBecomeUnavailable()
+            }
             .onOpenURL { url in
-                handleIncomingURL(url)
+                if appLockController.isLocked {
+                    pendingIncomingURL = url
+                    Task {
+                        await appLockController.unlock()
+                    }
+                } else {
+                    handleIncomingURL(url)
+                }
+            }
+        }
+    }
+
+    private var privacyLockOverlay: some View {
+        ZStack {
+            Color(.systemBackground).ignoresSafeArea()
+            VStack(spacing: 16) {
+                Image(systemName: appLockController.isLocked ? "lock.fill" : "film.stack")
+                    .font(.system(size: 44))
+                    .foregroundStyle(.tint)
+
+                if appLockController.isLocked {
+                    Text("Khua 已锁定")
+                        .font(.title3.weight(.semibold))
+
+                    if let error = appLockController.lastAuthError {
+                        Text(error)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 32)
+                    }
+
+                    Button {
+                        Task {
+                            await appLockController.unlock()
+                        }
+                    } label: {
+                        Label("使用\(appLockController.biometryDisplayName)解锁", systemImage: "faceid")
+                            .font(.body.weight(.medium))
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 10)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(appLockController.isAuthenticating)
+                }
             }
         }
     }

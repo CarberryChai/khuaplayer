@@ -6,57 +6,144 @@ struct LocalMediaItem: Identifiable, Hashable, Sendable {
     let url: URL
     let name: String
     let size: Int64
+    let allocatedSize: Int64
     let modifiedDate: Date?
+}
+
+struct VaultStorageFootprint: Equatable, Sendable {
+    let videoCount: Int
+    let totalAllocatedBytes: Int64
+    let totalLogicalBytes: Int64
 }
 
 @MainActor
 @Observable
 final class LocalLibraryStore {
+    static var defaultBaseURL: URL {
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        return appSupport.appendingPathComponent("KhuaMobile", isDirectory: true)
+    }
+
+    static var defaultVaultURL: URL {
+        defaultBaseURL.appendingPathComponent("Vault", isDirectory: true)
+    }
+
+    static var defaultStagingURL: URL {
+        defaultBaseURL.appendingPathComponent("Staging", isDirectory: true)
+    }
+
     private(set) var items: [LocalMediaItem] = []
+    private(set) var storageFootprint = VaultStorageFootprint(
+        videoCount: 0,
+        totalAllocatedBytes: 0,
+        totalLogicalBytes: 0
+    )
     private(set) var lastError: String?
 
-    @ObservationIgnored let documentsURL: URL
+    @ObservationIgnored let vaultURL: URL
+    @ObservationIgnored let stagingURL: URL
 
-    init(documentsURL: URL? = nil) {
-        if let documentsURL {
-            self.documentsURL = documentsURL
+    init(vaultURL: URL? = nil, stagingURL: URL? = nil) {
+        if let vaultURL {
+            self.vaultURL = vaultURL
+            self.stagingURL = stagingURL
+                ?? vaultURL.deletingLastPathComponent().appendingPathComponent("Staging", isDirectory: true)
         } else {
-            self.documentsURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
-                ?? FileManager.default.temporaryDirectory
+            self.vaultURL = Self.defaultVaultURL
+            self.stagingURL = stagingURL ?? Self.defaultStagingURL
         }
-        try? FileManager.default.createDirectory(at: self.documentsURL, withIntermediateDirectories: true)
+
+        let fm = FileManager.default
+        try? fm.createDirectory(at: self.vaultURL, withIntermediateDirectories: true)
+        try? fm.createDirectory(at: self.stagingURL, withIntermediateDirectories: true)
+        Self.applyVaultProtection(to: self.vaultURL, isDirectory: true)
+        Self.applyVaultProtection(to: self.stagingURL, isDirectory: true)
+        cleanupStagingDirectory()
         refresh()
     }
 
     func refresh() {
         let fm = FileManager.default
-        let keys: [URLResourceKey] = [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]
+        let keys: [URLResourceKey] = [
+            .isRegularFileKey,
+            .fileSizeKey,
+            .fileAllocatedSizeKey,
+            .totalFileAllocatedSizeKey,
+            .contentModificationDateKey
+        ]
         guard let urls = try? fm.contentsOfDirectory(
-            at: documentsURL,
+            at: vaultURL,
             includingPropertiesForKeys: keys,
             options: [.skipsHiddenFiles]
         ) else {
             items = []
+            storageFootprint = VaultStorageFootprint(videoCount: 0, totalAllocatedBytes: 0, totalLogicalBytes: 0)
             return
         }
 
         var loaded: [LocalMediaItem] = []
+        var totalAllocated: Int64 = 0
+        var totalLogical: Int64 = 0
+
         for url in urls {
             guard let vals = try? url.resourceValues(forKeys: Set(keys)),
                   vals.isRegularFile == true
             else { continue }
             let ext = url.pathExtension.lowercased()
             guard MediaFileTypes.supportedExtensions.contains(ext) else { continue }
+            let logical = Int64(vals.fileSize ?? 0)
+            let allocated = Int64(vals.totalFileAllocatedSize ?? vals.fileAllocatedSize ?? vals.fileSize ?? 0)
+            totalLogical += logical
+            totalAllocated += allocated
             loaded.append(LocalMediaItem(
                 id: url,
                 url: url,
                 name: url.lastPathComponent,
-                size: Int64(vals.fileSize ?? 0),
+                size: logical,
+                allocatedSize: allocated,
                 modifiedDate: vals.contentModificationDate
             ))
         }
+
         loaded.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
         items = loaded
+        storageFootprint = VaultStorageFootprint(
+            videoCount: loaded.count,
+            totalAllocatedBytes: totalAllocated,
+            totalLogicalBytes: totalLogical
+        )
+    }
+
+    @discardableResult
+    func ingestMove(from sourceURL: URL, preferredFilename: String? = nil) throws -> LocalMediaItem {
+        let fm = FileManager.default
+        try fm.createDirectory(at: vaultURL, withIntermediateDirectories: true)
+        Self.applyVaultProtection(to: vaultURL, isDirectory: true)
+
+        let safeName = sanitizedFilename(preferredFilename: preferredFilename, fallbackURL: sourceURL)
+        let resolvedSrc = sourceURL.resolvingSymlinksInPath()
+        let resolvedVault = vaultURL.resolvingSymlinksInPath()
+        if resolvedSrc.deletingLastPathComponent() == resolvedVault,
+           fm.fileExists(atPath: resolvedSrc.path) {
+            Self.applyVaultProtection(to: resolvedSrc, isDirectory: false)
+            refresh()
+            if let existing = items.first(where: { $0.url.resolvingSymlinksInPath() == resolvedSrc }) {
+                return existing
+            }
+        }
+
+        let destURL = uniqueDestinationURL(for: safeName)
+        do {
+            try fm.moveItem(at: sourceURL, to: destURL)
+        } catch {
+            try fm.copyItem(at: sourceURL, to: destURL)
+            try? fm.removeItem(at: sourceURL)
+        }
+
+        Self.applyVaultProtection(to: destURL, isDirectory: false)
+        refresh()
+        return resolvedItem(at: destURL)
     }
 
     @discardableResult
@@ -69,47 +156,109 @@ final class LocalLibraryStore {
         }
 
         let fm = FileManager.default
-        try fm.createDirectory(at: documentsURL, withIntermediateDirectories: true)
+        try fm.createDirectory(at: vaultURL, withIntermediateDirectories: true)
+        Self.applyVaultProtection(to: vaultURL, isDirectory: true)
 
         let resolvedSrc = sourceURL.resolvingSymlinksInPath()
-        let resolvedDocs = documentsURL.resolvingSymlinksInPath()
-        if resolvedSrc.deletingLastPathComponent() == resolvedDocs,
+        let resolvedVault = vaultURL.resolvingSymlinksInPath()
+        if resolvedSrc.deletingLastPathComponent() == resolvedVault,
            fm.fileExists(atPath: resolvedSrc.path) {
+            Self.applyVaultProtection(to: resolvedSrc, isDirectory: false)
             refresh()
             if let existing = items.first(where: { $0.url.resolvingSymlinksInPath() == resolvedSrc }) {
                 return existing
             }
         }
 
-        let rawName = (preferredFilename?.isEmpty == false ? preferredFilename! : sourceURL.lastPathComponent)
-        let safeName = rawName.isEmpty ? "video-\(Int(Date().timeIntervalSince1970)).mp4" : rawName
+        let safeName = sanitizedFilename(preferredFilename: preferredFilename, fallbackURL: sourceURL)
         let destURL = uniqueDestinationURL(for: safeName)
 
         if resolvedSrc != destURL.resolvingSymlinksInPath() {
             try fm.copyItem(at: sourceURL, to: destURL)
         }
-        refresh()
-        if let match = items.first(where: { $0.url.standardizedFileURL == destURL.standardizedFileURL }) {
-            return match
+        Self.applyVaultProtection(to: destURL, isDirectory: false)
+
+        if let docsDir = fm.urls(for: .documentDirectory, in: .userDomainMask).first {
+            let inboxPath = docsDir.appendingPathComponent("Inbox", isDirectory: true).resolvingSymlinksInPath().path
+            if resolvedSrc.path.hasPrefix(inboxPath + "/") {
+                try? fm.removeItem(at: sourceURL)
+            }
         }
-        let attrs = try? fm.attributesOfItem(atPath: destURL.path)
-        let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
-        return LocalMediaItem(id: destURL, url: destURL, name: destURL.lastPathComponent, size: size, modifiedDate: Date())
+
+        refresh()
+        return resolvedItem(at: destURL)
     }
 
     func delete(_ item: LocalMediaItem) {
         do {
             try FileManager.default.removeItem(at: item.url)
-            items.removeAll { $0.id == item.id }
             lastError = nil
+            refresh()
         } catch {
             lastError = error.localizedDescription
         }
     }
 
+    static func applyVaultProtection(to url: URL, isDirectory: Bool) {
+        var mutableURL = url
+        var resourceValues = URLResourceValues()
+        resourceValues.isExcludedFromBackup = true
+        try? mutableURL.setResourceValues(resourceValues)
+
+        #if !targetEnvironment(simulator)
+        try? FileManager.default.setAttributes(
+            [.protectionKey: FileProtectionType.complete],
+            ofItemAtPath: url.path
+        )
+        #else
+        if !isDirectory {
+            try? FileManager.default.setAttributes(
+                [.protectionKey: FileProtectionType.complete],
+                ofItemAtPath: url.path
+            )
+        }
+        #endif
+    }
+
+    private func cleanupStagingDirectory() {
+        let fm = FileManager.default
+        guard let stale = try? fm.contentsOfDirectory(at: stagingURL, includingPropertiesForKeys: nil) else {
+            return
+        }
+        for url in stale {
+            try? fm.removeItem(at: url)
+        }
+    }
+
+    private func sanitizedFilename(preferredFilename: String?, fallbackURL: URL) -> String {
+        let raw = (preferredFilename?.isEmpty == false ? preferredFilename! : fallbackURL.lastPathComponent)
+        let leaf = URL(fileURLWithPath: raw).lastPathComponent
+        if leaf.isEmpty || leaf == "." || leaf == ".." || leaf == "/" {
+            return "video-\(Int(Date().timeIntervalSince1970)).mp4"
+        }
+        return leaf
+    }
+
+    private func resolvedItem(at destURL: URL) -> LocalMediaItem {
+        if let match = items.first(where: { $0.url.standardizedFileURL == destURL.standardizedFileURL }) {
+            return match
+        }
+        let vals = try? destURL.resourceValues(forKeys: [.fileSizeKey, .totalFileAllocatedSizeKey, .fileAllocatedSizeKey])
+        let logical = Int64(vals?.fileSize ?? 0)
+        let allocated = Int64(vals?.totalFileAllocatedSize ?? vals?.fileAllocatedSize ?? vals?.fileSize ?? 0)
+        return LocalMediaItem(
+            id: destURL,
+            url: destURL,
+            name: destURL.lastPathComponent,
+            size: logical,
+            allocatedSize: allocated,
+            modifiedDate: Date()
+        )
+    }
+
     private func uniqueDestinationURL(for filename: String) -> URL {
         let fm = FileManager.default
-        let candidate = documentsURL.appendingPathComponent(filename)
+        let candidate = vaultURL.appendingPathComponent(filename)
         if !fm.fileExists(atPath: candidate.path) {
             return candidate
         }
@@ -117,11 +266,11 @@ final class LocalLibraryStore {
         let ext = (filename as NSString).pathExtension
         for n in 1...999 {
             let suffixed = ext.isEmpty ? "\(base)-\(n)" : "\(base)-\(n).\(ext)"
-            let next = documentsURL.appendingPathComponent(suffixed)
+            let next = vaultURL.appendingPathComponent(suffixed)
             if !fm.fileExists(atPath: next.path) {
                 return next
             }
         }
-        return documentsURL.appendingPathComponent("\(UUID().uuidString)-\(filename)")
+        return vaultURL.appendingPathComponent("\(UUID().uuidString)-\(filename)")
     }
 }

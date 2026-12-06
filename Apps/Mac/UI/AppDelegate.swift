@@ -48,6 +48,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         else { CaptionTaskCenter.shared.presentStatusDialog(for: t, in: nil) }
     }
 
+#if !SP_APP_STORE
+    @MainActor @objc func sendToiPhoneViaUSBAction(_ sender: Any?) {
+        USBMobileSenderController.shared.presentSendPanel()
+    }
+#endif
+
     @MainActor func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
         if menuItem.action == #selector(generateCaptionsAction(_:)) {
             guard #available(macOS 26.0, *) else { return false }

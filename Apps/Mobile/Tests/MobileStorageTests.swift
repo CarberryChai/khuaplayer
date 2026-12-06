@@ -1,4 +1,6 @@
+import Darwin
 import Foundation
+import SwiftUI
 import XCTest
 @testable import KhuaMobile
 
@@ -15,6 +17,30 @@ private final class InMemoryCredentialStore: ServerCredentialStoring, @unchecked
 
     func delete(forServerID id: UUID) {
         storage.removeValue(forKey: id)
+    }
+}
+
+private final class MockBiometricAuthenticator: BiometricAuthenticating, @unchecked Sendable {
+    let biometryDisplayName = "面容 ID"
+    private let lock = NSLock()
+    private var shouldSucceed: Bool
+
+    init(shouldSucceed: Bool) {
+        self.shouldSucceed = shouldSucceed
+    }
+
+    func setShouldSucceed(_ value: Bool) {
+        lock.lock()
+        shouldSucceed = value
+        lock.unlock()
+    }
+
+    func authenticate(reason: String) async -> Result<Void, Error> {
+        let ok: Bool = lock.withLock { shouldSucceed }
+        if ok {
+            return .success(())
+        }
+        return .failure(NSError(domain: "MockAuth", code: 1, userInfo: [NSLocalizedDescriptionKey: "Auth declined"]))
     }
 }
 
@@ -59,21 +85,44 @@ final class MobileStorageTests: XCTestCase {
     }
 
     @MainActor
-    func testLocalLibraryStoreFiltersAndDeletesMedia() throws {
-        let tmpDir = FileManager.default.temporaryDirectory
+    func testLocalLibraryStoreFiltersIngestsAndMeasuresFootprint() throws {
+        let rootDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("khua-lib-tests-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let vaultDir = rootDir.appendingPathComponent("Vault", isDirectory: true)
+        let stagingDir = rootDir.appendingPathComponent("Staging", isDirectory: true)
+        try FileManager.default.createDirectory(at: vaultDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: rootDir) }
 
-        try Data("video".utf8).write(to: tmpDir.appendingPathComponent("clip.mp4"))
-        try Data("ignore".utf8).write(to: tmpDir.appendingPathComponent("readme.txt"))
+        try Data("video".utf8).write(to: vaultDir.appendingPathComponent("clip.mp4"))
+        try Data("ignore".utf8).write(to: vaultDir.appendingPathComponent("readme.txt"))
+        try Data("stale".utf8).write(to: stagingDir.appendingPathComponent("interrupted.part"))
 
-        let lib = LocalLibraryStore(documentsURL: tmpDir)
+        let lib = LocalLibraryStore(vaultURL: vaultDir, stagingURL: stagingDir)
         XCTAssertEqual(lib.items.map(\.name), ["clip.mp4"])
+        XCTAssertEqual(lib.storageFootprint.videoCount, 1)
+        XCTAssertEqual(lib.storageFootprint.totalLogicalBytes, 5)
+        XCTAssertGreaterThan(lib.storageFootprint.totalAllocatedBytes, 0)
 
-        let item = try XCTUnwrap(lib.items.first)
-        lib.delete(item)
+        let vaultVals = try vaultDir.resourceValues(forKeys: [.isExcludedFromBackupKey])
+        XCTAssertEqual(vaultVals.isExcludedFromBackup, true)
+
+        let stagingContents = try FileManager.default.contentsOfDirectory(atPath: stagingDir.path)
+        XCTAssertTrue(stagingContents.isEmpty)
+
+        let externalURL = rootDir.appendingPathComponent("imported.mov")
+        try Data(repeating: 0x2A, count: 4096).write(to: externalURL)
+        let moved = try lib.ingestMove(from: externalURL)
+        XCTAssertEqual(moved.name, "imported.mov")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: externalURL.path))
+        XCTAssertEqual(lib.storageFootprint.videoCount, 2)
+
+        for item in lib.items {
+            lib.delete(item)
+        }
         XCTAssertTrue(lib.items.isEmpty)
+        XCTAssertEqual(lib.storageFootprint.videoCount, 0)
+        XCTAssertEqual(lib.storageFootprint.totalAllocatedBytes, 0)
     }
 
     func testMediaSourceFactories() throws {
@@ -96,49 +145,187 @@ final class MobileStorageTests: XCTestCase {
     }
 
     @MainActor
-    func testPlaybackProgressStoreLifecycleAndToggle() throws {
+    func testSwiftDataPlaybackProgressStoreHeadlessLifecycle() throws {
         let tmpDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("khua-progress-tests-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        let vaultDir = tmpDir.appendingPathComponent("Vault", isDirectory: true)
+        try FileManager.default.createDirectory(at: vaultDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tmpDir) }
 
-        let suiteName = "khua-progress-suite-\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let storeURL = tmpDir.appendingPathComponent("PlaybackProgress.store")
+        let vaultFile = vaultDir.appendingPathComponent("resume-test-\(UUID().uuidString).mp4")
+        let src = SPMediaSource.localFileURL(vaultFile)
 
-        let storeURL = tmpDir.appendingPathComponent("playback_progress.json")
-        let docsDir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
-        let docsFile = docsDir.appendingPathComponent("resume-test-\(UUID().uuidString).mp4")
-        let src = SPMediaSource.localFileURL(docsFile)
-
-        let store = PlaybackProgressStore(storageURL: storeURL, userDefaults: defaults)
-        XCTAssertTrue(store.isMemoryEnabled)
+        let container = try PlaybackProgressStore.makeContainer(storeURL: storeURL, inMemory: false)
+        let store = PlaybackProgressStore(container: container, vaultURL: vaultDir)
         XCTAssertNil(store.resumePosition(for: src))
 
         // Positions below 3s are ignored.
         store.recordProgress(for: src, position: 2.0, duration: 120.0)
         XCTAssertNil(store.resumePosition(for: src))
 
-        // Mid-playback progress persists and reloads.
+        // Mid-playback progress persists across reopening the SwiftData SQLite store.
         store.recordProgress(for: src, position: 47.5, duration: 120.0)
         XCTAssertEqual(store.resumePosition(for: src) ?? 0, 47.5, accuracy: 0.001)
-        XCTAssertEqual(store.savedRecord(forLocalFilename: docsFile.lastPathComponent)?.position ?? 0, 47.5, accuracy: 0.001)
 
-        let reloaded = PlaybackProgressStore(storageURL: storeURL, userDefaults: defaults)
+        let reloaded = PlaybackProgressStore(storeURL: storeURL, vaultURL: vaultDir)
         XCTAssertEqual(reloaded.resumePosition(for: src) ?? 0, 47.5, accuracy: 0.001)
 
-        // Disabling memory suppresses resume and new writes without losing setting across reloads.
-        reloaded.setMemoryEnabled(false)
-        XCTAssertNil(reloaded.resumePosition(for: src))
-        reloaded.recordProgress(for: src, position: 80.0, duration: 120.0)
-        let reloadedDisabled = PlaybackProgressStore(storageURL: storeURL, userDefaults: defaults)
-        XCTAssertFalse(reloadedDisabled.isMemoryEnabled)
-        XCTAssertNil(reloadedDisabled.resumePosition(for: src))
+        // Updating overwrites the unique entry cleanly.
+        reloaded.recordProgress(for: src, position: 63.25, duration: 120.0)
+        let reloadedUpdated = PlaybackProgressStore(storeURL: storeURL, vaultURL: vaultDir)
+        XCTAssertEqual(reloadedUpdated.resumePosition(for: src) ?? 0, 63.25, accuracy: 0.001)
 
-        // Re-enabling restores resume at last saved valid point; near-end clears entry.
-        reloadedDisabled.setMemoryEnabled(true)
-        XCTAssertEqual(reloadedDisabled.resumePosition(for: src) ?? 0, 47.5, accuracy: 0.001)
-        reloadedDisabled.recordProgress(for: src, position: 117.0, duration: 120.0)
-        XCTAssertNil(reloadedDisabled.resumePosition(for: src))
+        // Near-end clears the progress entry.
+        reloadedUpdated.recordProgress(for: src, position: 117.0, duration: 120.0)
+        XCTAssertNil(reloadedUpdated.resumePosition(for: src))
+    }
+
+    @MainActor
+    func testAppLockControllerPoliciesAndCurtain() async throws {
+        let suiteName = "khua-lock-suite-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let auth = MockBiometricAuthenticator(shouldSucceed: false)
+        let lock = AppLockController(userDefaults: defaults, authenticator: auth)
+        XCTAssertFalse(lock.isLockEnabled)
+        XCTAssertFalse(lock.isLocked)
+        XCTAssertFalse(lock.isPrivacyCurtainVisible)
+
+        let failedEnable = await lock.setLockEnabled(true)
+        XCTAssertFalse(failedEnable)
+        XCTAssertFalse(lock.isLockEnabled)
+
+        auth.setShouldSucceed(true)
+        let enabled = await lock.setLockEnabled(true)
+        XCTAssertTrue(enabled)
+        XCTAssertTrue(lock.isLockEnabled)
+        XCTAssertFalse(lock.isLocked)
+
+        // App Switcher transition blanks preview without triggering re-lock prematurely.
+        lock.handleScenePhaseChange(.inactive)
+        XCTAssertTrue(lock.isPrivacyCurtainVisible)
+        XCTAssertFalse(lock.isLocked)
+
+        // Returning active without backgrounding lifts the curtain.
+        lock.handleScenePhaseChange(.active)
+        XCTAssertFalse(lock.isPrivacyCurtainVisible)
+
+        // Moving to background immediately locks.
+        lock.handleScenePhaseChange(.background)
+        XCTAssertTrue(lock.isLocked)
+        XCTAssertTrue(lock.isPrivacyCurtainVisible)
+
+        await lock.unlock()
+        XCTAssertFalse(lock.isLocked)
+        XCTAssertFalse(lock.isPrivacyCurtainVisible)
+
+        // Protected data unavailable (screen lock) also immediately locks.
+        lock.handleProtectedDataWillBecomeUnavailable()
+        XCTAssertTrue(lock.isLocked)
+        XCTAssertTrue(lock.isPrivacyCurtainVisible)
+    }
+
+    @MainActor
+    func testUSBTransferReceiverStreamsIntoVault() async throws {
+        let rootDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("khua-usb-tests-\(UUID().uuidString)")
+        let vaultDir = rootDir.appendingPathComponent("Vault", isDirectory: true)
+        let stagingDir = rootDir.appendingPathComponent("Staging", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: rootDir) }
+
+        let lib = LocalLibraryStore(vaultURL: vaultDir, stagingURL: stagingDir)
+        let receiver = USBTransferReceiver(libraryStore: lib, port: 0)
+        try receiver.start()
+        defer { receiver.stop() }
+
+        let port = receiver.listeningPort
+        XCTAssertGreaterThan(port, 0)
+
+        let payload = Data(repeating: 0xAB, count: 128 * 1024)
+        let responseMessage: String = try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+                    guard fd >= 0 else {
+                        throw NSError(domain: "USBTest", code: 1)
+                    }
+                    defer { Darwin.close(fd) }
+
+                    var addr = sockaddr_in()
+                    addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+                    addr.sin_family = sa_family_t(AF_INET)
+                    addr.sin_port = port.bigEndian
+                    addr.sin_addr = in_addr(s_addr: INADDR_LOOPBACK.bigEndian)
+
+                    let rc = withUnsafePointer(to: &addr) {
+                        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                            Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                        }
+                    }
+                    guard rc == 0 else {
+                        throw NSError(domain: "USBTest", code: Int(errno))
+                    }
+
+                    let nameData = Data("nested/folder/usb_sample.mp4".utf8)
+                    var packet = Data("KHUAUSB1".utf8)
+                    var beNameLen = UInt32(nameData.count).bigEndian
+                    var beFileSize = UInt64(payload.count).bigEndian
+                    withUnsafeBytes(of: &beNameLen) { packet.append(contentsOf: $0) }
+                    withUnsafeBytes(of: &beFileSize) { packet.append(contentsOf: $0) }
+                    packet.append(nameData)
+                    packet.append(payload)
+
+                    try packet.withUnsafeBytes { raw in
+                        guard let base = raw.baseAddress else { return }
+                        var sent = 0
+                        while sent < packet.count {
+                            let n = Darwin.send(fd, base.advanced(by: sent), packet.count - sent, 0)
+                            guard n > 0 else { throw NSError(domain: "USBTest", code: 2) }
+                            sent += n
+                        }
+                    }
+
+                    var hdr = Data(count: 9)
+                    var offset = 0
+                    try hdr.withUnsafeMutableBytes { raw in
+                        guard let base = raw.baseAddress else { return }
+                        while offset < 9 {
+                            let n = Darwin.recv(fd, base.advanced(by: offset), 9 - offset, 0)
+                            guard n > 0 else { throw NSError(domain: "USBTest", code: 3) }
+                            offset += n
+                        }
+                    }
+                    guard hdr.prefix(4) == Data("KRES".utf8), hdr[4] == 0 else {
+                        throw NSError(domain: "USBTest", code: 4)
+                    }
+                    var msgLenBE: UInt32 = 0
+                    _ = withUnsafeMutableBytes(of: &msgLenBE) { hdr.copyBytes(to: $0, from: 5..<9) }
+                    let msgLen = Int(UInt32(bigEndian: msgLenBE))
+                    var msgData = Data(count: msgLen)
+                    offset = 0
+                    try msgData.withUnsafeMutableBytes { raw in
+                        guard let base = raw.baseAddress else { return }
+                        while offset < msgLen {
+                            let n = Darwin.recv(fd, base.advanced(by: offset), msgLen - offset, 0)
+                            guard n > 0 else { throw NSError(domain: "USBTest", code: 5) }
+                            offset += n
+                        }
+                    }
+                    let msg = String(data: msgData, encoding: .utf8) ?? ""
+                    continuation.resume(returning: msg)
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+
+        XCTAssertEqual(responseMessage, "usb_sample.mp4")
+        XCTAssertEqual(lib.items.map(\.name), ["usb_sample.mp4"])
+        let savedURL = try XCTUnwrap(lib.items.first?.url)
+        XCTAssertEqual(try Data(contentsOf: savedURL), payload)
+        let stagingFiles = try FileManager.default.contentsOfDirectory(atPath: stagingDir.path)
+        XCTAssertTrue(stagingFiles.isEmpty)
     }
 }

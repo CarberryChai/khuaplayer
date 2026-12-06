@@ -77,6 +77,9 @@ targets:
       - sdk: Network.framework
       - sdk: Security.framework
       - sdk: AVFoundation.framework
+      - sdk: SwiftData.framework
+      - sdk: LocalAuthentication.framework
+      - sdk: Photos.framework
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(KHUA_MOBILE_BUNDLE_ID)

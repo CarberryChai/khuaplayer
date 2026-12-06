@@ -2,6 +2,7 @@ import AVFoundation
 import Foundation
 import MediaPlayer
 import Observation
+import SwiftUI
 import UIKit
 
 struct MobileAudioTrack: Identifiable, Hashable {
@@ -45,26 +46,29 @@ final class MobilePlayerController: NSObject, SPPlayerCoreDelegate {
     private(set) var audioTracks: [MobileAudioTrack] = []
     private(set) var currentAudioTrackIndex: Int = -1
     private(set) var isScrubbing = false
-    private(set) var statusToast: String?
-
-    var isProgressMemoryEnabled: Bool { progressStore.isMemoryEnabled }
 
     @ObservationIgnored private let source: SPMediaSource
     @ObservationIgnored private let progressStore: PlaybackProgressStore
+    @ObservationIgnored private let appLockController: AppLockController
     @ObservationIgnored private var core: SPPlayerCore?
     @ObservationIgnored private var displayEnvironment: SPIOSDisplayEnvironment?
     @ObservationIgnored private var lastCoarseSeekTime: CFAbsoluteTime = 0
     @ObservationIgnored private var lastProgressSaveTime: CFAbsoluteTime = 0
-    @ObservationIgnored private var toastTask: Task<Void, Never>?
     @ObservationIgnored private var remoteCommandTargetsRegistered = false
 
     var isPlaying: Bool { state == .playing }
     var isOpening: Bool { state == .opening }
 
-    init(title: String, source: SPMediaSource, progressStore: PlaybackProgressStore) {
+    init(
+        title: String,
+        source: SPMediaSource,
+        progressStore: PlaybackProgressStore,
+        appLockController: AppLockController
+    ) {
         self.title = title
         self.source = source
         self.progressStore = progressStore
+        self.appLockController = appLockController
         super.init()
     }
 
@@ -88,23 +92,11 @@ final class MobilePlayerController: NSObject, SPPlayerCoreDelegate {
             if let resumeSec {
                 position = resumeSec
                 try core.open(source, startAt: resumeSec)
-                showToast("已从 \(Self.formatTime(resumeSec)) 继续播放")
             } else {
                 try core.open(source)
             }
         } catch {
             errorMessage = error.localizedDescription
-        }
-    }
-
-    func toggleProgressMemory() {
-        let next = !progressStore.isMemoryEnabled
-        progressStore.setMemoryEnabled(next)
-        if next {
-            persistProgress(force: true)
-            showToast("已开启进度记忆")
-        } else {
-            showToast("已关闭进度记忆")
         }
     }
 
@@ -185,17 +177,34 @@ final class MobilePlayerController: NSObject, SPPlayerCoreDelegate {
         core?.displayScreenChanged()
     }
 
-    func handleSceneActiveChanged(_ isActive: Bool) {
-        if !isActive {
+    func handleScenePhaseChanged(_ phase: ScenePhase) {
+        switch phase {
+        case .active:
+            if !appLockController.isLocked {
+                core?.setWindowVisibleForRendering(true)
+            }
+        case .inactive:
+            persistProgress(force: true)
+            core?.setWindowVisibleForRendering(false)
+        case .background:
+            handleScreenLockedOrBackgrounded()
+        @unknown default:
+            break
+        }
+    }
+
+    func handleScreenLockedOrBackgrounded() {
+        if isPlaying {
+            pause()
+        } else {
             persistProgress(force: true)
         }
-        core?.setWindowVisibleForRendering(isActive)
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+        core?.setWindowVisibleForRendering(false)
     }
 
     func close() {
         persistProgress(force: true)
-        toastTask?.cancel()
-        toastTask = nil
         UIApplication.shared.isIdleTimerDisabled = false
         unregisterRemoteCommands()
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
@@ -266,16 +275,6 @@ final class MobilePlayerController: NSObject, SPPlayerCoreDelegate {
         progressStore.recordProgress(for: source, position: position, duration: duration)
     }
 
-    private func showToast(_ message: String) {
-        toastTask?.cancel()
-        statusToast = message
-        toastTask = Task {
-            try? await Task.sleep(for: .seconds(1.8))
-            guard !Task.isCancelled else { return }
-            statusToast = nil
-        }
-    }
-
     private func refreshTrackAndFormatMetadata() {
         guard let core else { return }
         hdrDescription = core.hdrDescription
@@ -299,6 +298,10 @@ final class MobilePlayerController: NSObject, SPPlayerCoreDelegate {
     }
 
     private func publishNowPlayingInfo() {
+        if appLockController.isLockEnabled || appLockController.isLocked {
+            MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+            return
+        }
         var info: [String: Any] = [
             MPMediaItemPropertyTitle: title,
             MPNowPlayingInfoPropertyElapsedPlaybackTime: position,

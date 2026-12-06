@@ -1,124 +1,176 @@
 import Foundation
-import Observation
+import SwiftData
 
-struct PlaybackProgressRecord: Codable, Equatable, Sendable {
+@Model
+final class PlaybackProgressEntry {
+    #Unique<PlaybackProgressEntry>([\.mediaKey])
+
+    var mediaKey: String
     var position: Double
     var duration: Double
     var updatedAt: Date
+
+    init(mediaKey: String, position: Double, duration: Double, updatedAt: Date = Date()) {
+        self.mediaKey = mediaKey
+        self.position = position
+        self.duration = duration
+        self.updatedAt = updatedAt
+    }
 }
 
 @MainActor
-@Observable
 final class PlaybackProgressStore {
-    private static let enabledDefaultsKey = "khua.mobile.playbackProgressMemoryEnabled"
     private static let minResumeSeconds = 3.0
     private static let endMarginSeconds = 5.0
     private static let maxStoredEntries = 500
 
-    private(set) var isMemoryEnabled: Bool
-    private(set) var records: [String: PlaybackProgressRecord] = [:]
-
-    @ObservationIgnored private let storageURL: URL
-    @ObservationIgnored private let userDefaults: UserDefaults
-
-    init(
-        storageURL: URL? = nil,
-        userDefaults: UserDefaults = .standard
-    ) {
-        if let storageURL {
-            self.storageURL = storageURL
-        } else {
-            let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-                ?? FileManager.default.temporaryDirectory
-            self.storageURL = appSupport.appendingPathComponent("KhuaMobile/playback_progress.json")
-        }
-        self.userDefaults = userDefaults
-        if userDefaults.object(forKey: Self.enabledDefaultsKey) == nil {
-            self.isMemoryEnabled = true
-        } else {
-            self.isMemoryEnabled = userDefaults.bool(forKey: Self.enabledDefaultsKey)
-        }
-        load()
+    static var defaultStoreURL: URL {
+        LocalLibraryStore.defaultBaseURL.appendingPathComponent("PlaybackProgress.store")
     }
 
-    func setMemoryEnabled(_ enabled: Bool) {
-        isMemoryEnabled = enabled
-        userDefaults.set(enabled, forKey: Self.enabledDefaultsKey)
+    private let container: ModelContainer
+    private let modelContext: ModelContext
+    private let vaultURL: URL
+
+    static func makeContainer(storeURL: URL? = nil, inMemory: Bool = false) throws -> ModelContainer {
+        let schema = Schema([PlaybackProgressEntry.self])
+        let config: ModelConfiguration
+        if inMemory {
+            config = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true, cloudKitDatabase: .none)
+        } else {
+            let url = storeURL ?? defaultStoreURL
+            let dir = url.deletingLastPathComponent()
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            LocalLibraryStore.applyVaultProtection(to: dir, isDirectory: true)
+            config = ModelConfiguration(schema: schema, url: url, cloudKitDatabase: .none)
+        }
+        return try ModelContainer(for: schema, configurations: [config])
+    }
+
+    init(
+        container: ModelContainer? = nil,
+        storeURL: URL? = nil,
+        vaultURL: URL = LocalLibraryStore.defaultVaultURL
+    ) {
+        self.vaultURL = vaultURL
+        if let container {
+            self.container = container
+        } else {
+            do {
+                self.container = try Self.makeContainer(storeURL: storeURL, inMemory: false)
+            } catch {
+                NSLog("PlaybackProgressStore persistent container failed (%@), falling back to in-memory: %@",
+                      (storeURL ?? Self.defaultStoreURL).path, String(describing: error))
+                self.container = try! Self.makeContainer(inMemory: true)
+            }
+        }
+        let ctx = ModelContext(self.container)
+        ctx.autosaveEnabled = false
+        self.modelContext = ctx
     }
 
     func resumePosition(for source: SPMediaSource) -> Double? {
-        guard isMemoryEnabled else { return nil }
-        let key = Self.mediaKey(for: source)
-        guard let rec = records[key],
-              Self.isResumable(position: rec.position, duration: rec.duration)
+        let key = mediaKey(for: source)
+        guard let entry = fetchEntry(forKey: key),
+              Self.isResumable(position: entry.position, duration: entry.duration)
         else {
             return nil
         }
-        return rec.position
-    }
-
-    func savedRecord(forLocalFilename filename: String) -> PlaybackProgressRecord? {
-        guard isMemoryEnabled else { return nil }
-        guard let rec = records[Self.localKey(filename: filename)],
-              Self.isResumable(position: rec.position, duration: rec.duration)
-        else {
-            return nil
-        }
-        return rec
+        return entry.position
     }
 
     func recordProgress(for source: SPMediaSource, position: Double, duration: Double) {
-        guard isMemoryEnabled,
-              position.isFinite, duration.isFinite, duration > 0
-        else { return }
-        let key = Self.mediaKey(for: source)
+        guard position.isFinite, duration.isFinite, duration > 0 else { return }
+        let key = mediaKey(for: source)
         if duration > 10.0 && position >= duration - Self.endMarginSeconds {
-            if records.removeValue(forKey: key) != nil {
-                persist()
+            if let existing = fetchEntry(forKey: key) {
+                modelContext.delete(existing)
+                try? modelContext.save()
             }
             return
         }
         guard position >= Self.minResumeSeconds else { return }
-        records[key] = PlaybackProgressRecord(
-            position: position,
-            duration: duration,
-            updatedAt: Date()
-        )
+
+        if let existing = fetchEntry(forKey: key) {
+            existing.position = position
+            existing.duration = duration
+            existing.updatedAt = Date()
+        } else {
+            modelContext.insert(
+                PlaybackProgressEntry(
+                    mediaKey: key,
+                    position: position,
+                    duration: duration,
+                    updatedAt: Date()
+                )
+            )
+        }
         trimIfNeeded()
-        persist()
+        do {
+            try modelContext.save()
+        } catch {
+            NSLog("PlaybackProgressStore save failed: %@", String(describing: error))
+        }
     }
 
     func clearProgress(for source: SPMediaSource) {
-        let key = Self.mediaKey(for: source)
-        if records.removeValue(forKey: key) != nil {
-            persist()
+        let key = mediaKey(for: source)
+        if let existing = fetchEntry(forKey: key) {
+            modelContext.delete(existing)
+            try? modelContext.save()
         }
     }
 
     func clearProgress(forLocalFilename filename: String) {
-        if records.removeValue(forKey: Self.localKey(filename: filename)) != nil {
-            persist()
+        let key = Self.vaultKey(filename: filename)
+        if let existing = fetchEntry(forKey: key) {
+            modelContext.delete(existing)
+            try? modelContext.save()
         }
     }
 
-    static func localKey(filename: String) -> String {
-        "local:\(filename)"
+    static func vaultKey(filename: String) -> String {
+        "vault:\(filename)"
     }
 
-    static func mediaKey(for source: SPMediaSource) -> String {
+    func mediaKey(for source: SPMediaSource) -> String {
         if let localURL = source.localURL {
-            let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first?
-                .standardizedFileURL.path
-            let path = localURL.standardizedFileURL.path
-            if let docs, path.hasPrefix(docs + "/") {
-                return localKey(filename: localURL.lastPathComponent)
+            let resolvedVault = vaultURL.resolvingSymlinksInPath().standardizedFileURL.path
+            let resolvedFile = localURL.resolvingSymlinksInPath().standardizedFileURL.path
+            if resolvedFile.hasPrefix(resolvedVault + "/") {
+                return Self.vaultKey(filename: localURL.lastPathComponent)
             }
-            return "local-path:\(path)"
+            return "local-path:\(resolvedFile)"
         }
         if let hint = source.pathHint, !hint.isEmpty {
             return "remote:\(hint)"
         }
         return "name:\(source.displayName)"
+    }
+
+    private func fetchEntry(forKey key: String) -> PlaybackProgressEntry? {
+        var descriptor = FetchDescriptor<PlaybackProgressEntry>(
+            predicate: #Predicate { $0.mediaKey == key }
+        )
+        descriptor.fetchLimit = 1
+        do {
+            return try modelContext.fetch(descriptor).first
+        } catch {
+            NSLog("PlaybackProgressStore fetch failed: %@", String(describing: error))
+            return nil
+        }
+    }
+
+    private func trimIfNeeded() {
+        let descriptor = FetchDescriptor<PlaybackProgressEntry>(
+            sortBy: [SortDescriptor(\.updatedAt, order: .reverse)]
+        )
+        guard let all = try? modelContext.fetch(descriptor),
+              all.count > Self.maxStoredEntries
+        else { return }
+        for entry in all.dropFirst(Self.maxStoredEntries) {
+            modelContext.delete(entry)
+        }
     }
 
     private static func isResumable(position: Double, duration: Double) -> Bool {
@@ -129,30 +181,5 @@ final class PlaybackProgressStore {
             return false
         }
         return true
-    }
-
-    private func load() {
-        guard let data = try? Data(contentsOf: storageURL),
-              let decoded = try? JSONDecoder().decode([String: PlaybackProgressRecord].self, from: data)
-        else {
-            records = [:]
-            return
-        }
-        records = decoded
-    }
-
-    private func trimIfNeeded() {
-        guard records.count > Self.maxStoredEntries else { return }
-        let sorted = records.sorted { $0.value.updatedAt > $1.value.updatedAt }
-        records = Dictionary(uniqueKeysWithValues: sorted.prefix(Self.maxStoredEntries).map { ($0.key, $0.value) })
-    }
-
-    private func persist() {
-        let dir = storageURL.deletingLastPathComponent()
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        guard let data = try? encoder.encode(records) else { return }
-        try? data.write(to: storageURL, options: .atomic)
     }
 }
