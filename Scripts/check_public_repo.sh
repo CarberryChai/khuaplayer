@@ -111,6 +111,7 @@ ENGLISH_FILES=(
   Scripts/run.sh
   Scripts/verify_app_bundle.sh
   Scripts/verify_public_surface.py
+  Scripts/lib/check_repo_invariants.py
   Scripts/lib/build_common.sh
   Scripts/lib/verify_developer_id_app.sh
   Scripts/lib/verify_developer_id_dmg.sh
@@ -154,9 +155,10 @@ PY
 
 while IFS= read -r script; do
   /bin/bash -n "$script"
-done < <(find Scripts Apps/Mac/Scripts -type f -name '*.sh' | sort)
+done < <(find Scripts Apps/Mac/Scripts Apps/Mobile/Scripts -type f -name '*.sh' | sort)
 
 python3 -m json.tool ThirdParty/deps.lock.json >/dev/null
+python3 -m json.tool ThirdParty/deps.ios.lock.json >/dev/null
 python3 -m json.tool Design/AppIcon/KhuaPlayer.icon/icon.json >/dev/null
 python3 -m json.tool Design/AppIcon/export-manifest.json >/dev/null
 python3 -m json.tool Apps/Mac/Resources/Localizable.xcstrings >/dev/null
@@ -166,8 +168,10 @@ python3 Design/AppIcon/check_appicon.py \
   --shipping Apps/Mac/Resources/Assets.xcassets/AppIcon.appiconset
 python3 Scripts/l10n.py check --full
 python3 Scripts/verify_public_surface.py
+python3 Scripts/lib/check_repo_invariants.py
 
 plutil -lint Apps/Mac/Info.plist >/dev/null
+plutil -lint Apps/Mobile/Info.plist >/dev/null
 plutil -lint Apps/Mac/KhuaPlayer.entitlements >/dev/null
 plutil -lint Apps/Mac/QuickLook/Info.plist >/dev/null
 plutil -lint Apps/Mac/QuickLook/KhuaPlayerQuickLook.entitlements >/dev/null
