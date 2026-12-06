@@ -107,9 +107,13 @@ BUILT_VERSION="$(/usr/bin/plutil -extract CFBundleShortVersionString raw \
 
 MINOS="$(/usr/bin/otool -l "$FW/Versions/B/Sparkle" | \
   awk '/minos/ {print $2; exit}')"
-case "$MINOS" in
-  1[5-9].*|[2-9][0-9].*) sp_die "Sparkle minos $MINOS exceeds the 14.0 gate" ;;
-esac
+if [ -z "$MINOS" ] || ! python3 -c '
+import sys
+def vt(v): return tuple(int(x) for x in v.split("."))
+sys.exit(0 if vt(sys.argv[1]) <= vt(sys.argv[2]) else 1)
+' "$MINOS" "$MACOSX_DEPLOYMENT_TARGET"; then
+  sp_die "Sparkle minos ${MINOS:-unknown} exceeds the $MACOSX_DEPLOYMENT_TARGET gate"
+fi
 
 # Sign nested code from the inside out for local ad-hoc packaging. A future
 # Developer ID release lane must replace these signatures explicitly.

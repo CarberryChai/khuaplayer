@@ -1,6 +1,6 @@
 #!/bin/bash
 # Khua — reproducible libass dylib with a fully static dependency chain.
-# Output: ThirdParty/subtitles-min/lib/libass.9.dylib (macOS 14+, arm64).
+# Output: ThirdParty/subtitles-min/lib/libass.9.dylib (macOS 27+, arm64).
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -215,10 +215,13 @@ if otool -L "$DYLIB" | grep -Eq '/opt/homebrew|/usr/local|/opt/X11'; then
   sp_die "libass still references a package-manager dynamic library"
 fi
 MINOS="$(vtool -show-build "$DYLIB" | awk '/minos/ {print $2; exit}')"
-case "$MINOS" in
-  10.*|11.*|12.*|13.*|14.*) ;;
-  *) sp_die "libass has an incompatible minimum OS version: ${MINOS:-unknown}" ;;
-esac
+if [ -z "$MINOS" ] || ! python3 -c '
+import sys
+def vt(v): return tuple(int(x) for x in v.split("."))
+sys.exit(0 if vt(sys.argv[1]) <= vt(sys.argv[2]) else 1)
+' "$MINOS" "$MACOSX_DEPLOYMENT_TARGET"; then
+  sp_die "libass has an incompatible minimum OS version: ${MINOS:-unknown}"
+fi
 
 DYLIB_STRINGS="$(strings -a "$DYLIB")"
 DYLIB_SYMBOLS="$(nm "$DYLIB")"

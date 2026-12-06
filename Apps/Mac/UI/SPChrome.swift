@@ -2124,7 +2124,7 @@ final class SPHoverPreviewCard: NSView {
                               "position": NSNull(), "hidden": NSNull()]
         imageLayer.contentsGravity = .resize
 
-        imageLayer.wantsExtendedDynamicRangeContent = true
+        imageLayer.preferredDynamicRange = .high
         layer?.addSublayer(imageLayer)
         isHidden = true
     }

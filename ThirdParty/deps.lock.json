@@ -2,7 +2,7 @@
   "schema": 1,
   "target": {
     "arch": "arm64",
-    "macos_min": "14.0",
+    "macos_min": "27.0",
     "source_date_epoch": 1767225600
   },
   "dependencies": {
