@@ -1,5 +1,5 @@
 {
-  "feedUrl": "https://khua.app/updates/appcast.xml",
-  "publicKey": "d8nyI3ZvaY4fTRHzcLYyygiRagGoGRdObweyoAARQ+0=",
-  "keychainAccount": "app.khuaplayer.KhuaPlayer"
+  "feedUrl": "https://github.com/CarberryChai/khuaplayer/releases/latest/download/appcast.xml",
+  "publicKey": "b86IUAylWWKEpZzeKflgBEDTv/oGnPunrFG+PFlwNeI=",
+  "keychainAccount": "carberrychai.khuaplayer"
 }

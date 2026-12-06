@@ -31,8 +31,16 @@ echo "==> Verifying/building the self-contained subtitle stack"
 echo "==> Verifying/building Sparkle for optional direct-distribution updates"
 ./Scripts/build_sparkle.sh
 
-SPARKLE_FEED_URL="${KHUA_SPARKLE_FEED_URL:-}"
-SPARKLE_PUBLIC_ED_KEY="${KHUA_SPARKLE_PUBLIC_ED_KEY:-}"
+if [ "$CONFIG" = "Release" ] && \
+   [ -z "${KHUA_SPARKLE_FEED_URL+x}" ] && \
+   [ -z "${KHUA_SPARKLE_PUBLIC_ED_KEY+x}" ] && \
+   [ -f "Distribution/sparkle.json" ]; then
+  SPARKLE_FEED_URL="$(plutil -extract feedUrl raw -o - Distribution/sparkle.json)"
+  SPARKLE_PUBLIC_ED_KEY="$(plutil -extract publicKey raw -o - Distribution/sparkle.json)"
+else
+  SPARKLE_FEED_URL="${KHUA_SPARKLE_FEED_URL:-}"
+  SPARKLE_PUBLIC_ED_KEY="${KHUA_SPARKLE_PUBLIC_ED_KEY:-}"
+fi
 if { [ -n "$SPARKLE_FEED_URL" ] && [ -z "$SPARKLE_PUBLIC_ED_KEY" ]; } ||
    { [ -z "$SPARKLE_FEED_URL" ] && [ -n "$SPARKLE_PUBLIC_ED_KEY" ]; }; then
   echo "error: KHUA_SPARKLE_FEED_URL and KHUA_SPARKLE_PUBLIC_ED_KEY must be supplied together" >&2
