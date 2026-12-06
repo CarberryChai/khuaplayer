@@ -1,62 +1,27 @@
 # Contributing
 
-Thank you for helping improve Khua.
+Keep changes focused on the shipping player or its public build pipeline, preserve the `SP` internal symbol prefix unless an ABI-level rename is required, and do not rename bundle identifiers or internal `KhuaPlayer` modules to change visible branding. See [REPOSITORY_LAYOUT.md](REPOSITORY_LAYOUT.md) for source ownership and build entry points.
 
-## Before opening a change
+## Localization workflow
 
-- Keep changes focused on the shipping player or its public build pipeline.
-- Do not commit generated Xcode projects, build products, dependency sources,
-  downloaded media, benchmarks, or local logs.
-- Preserve the existing `SP` internal symbol prefix unless a change genuinely
-  requires an ABI-level rename.
-- Keep public documentation, diagnostics, and new source comments in English.
-- Follow the source ownership described in
-  [REPOSITORY_LAYOUT.md](REPOSITORY_LAYOUT.md). Product and platform directories
-  are not independent packages; do not assume the current media or subtitle
-  APIs already support iOS.
-- Add user-facing strings to `Apps/Mac/Resources/Localizable.xcstrings`.
-  English is the source language; merged shipping changes must keep all
-  supported locales complete and preserve every format placeholder.
-
-Use the localization workflow before opening a pull request:
+Add user-facing Mac strings to `Apps/Mac/Resources/Localizable.xcstrings` (English source). When translations are incomplete:
 
 ```bash
 python3 Scripts/l10n.py status
+python3 Scripts/l10n.py export <directory>
+# Translate each locale file, reduce entries to {key: translated_string}, then:
+python3 Scripts/l10n.py merge <directory>
 python3 Scripts/l10n.py check --full
 ```
 
-When translations are missing, `Scripts/l10n.py export <directory>` creates a
-JSON file per incomplete locale with English and Simplified Chinese reference
-text. Translate those files, reduce each entry to `{key: translated_string}`,
-then run `Scripts/l10n.py merge <directory>` and the full check again.
+## Verification
 
-## Build verification
-
-### Product naming
-
-Use `Khua` for the app bundle, Dock, Finder, application menu, idle window, and
-localized `app.displayName`. The About panel uses the full product name
-`Khua Player` from `SPProductName` in `Apps/Mac/project.yml` and its generated
-Info.plist. Keep that metadata separate from system display names; do not rename
-bundle identifiers or internal `KhuaPlayer` modules to change visible branding.
-
-### Checks
-
-Use an Apple Silicon Mac with Xcode and the macOS 26.4 SDK or later, then run
-these commands from the repository root:
+Run on an Apple silicon Mac with Xcode and the macOS 26.4 SDK or later:
 
 ```bash
 ./Scripts/check_public_repo.sh
 ./Apps/Mac/Scripts/build.sh Release
-./Scripts/verify_app_bundle.sh \
-  .build/Build/Products/Release/Khua.app
+./Scripts/verify_app_bundle.sh .build/Build/Products/Release/Khua.app
 ```
 
-`Scripts/build.sh` remains a compatibility entry point. Edit
-`Apps/Mac/project.yml` for Mac build configuration changes, not the generated
-`Apps/Mac/KhuaPlayer.xcodeproj`. The shared `.build` directory and root-level
-`Khua.app` deployment location are unchanged.
-
-Describe the media formats and macOS versions exercised in the pull request.
-The public repository intentionally does not ship large media fixtures or the
-maintainers' extended benchmark and reliability suites.
+For iOS changes, also run `./Apps/Mobile/Scripts/build.sh test`. Note in your pull request which media formats and OS versions were exercised; extended media fixtures and benchmark suites are maintained outside this repository.

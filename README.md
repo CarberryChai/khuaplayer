@@ -64,8 +64,7 @@ for feature availability.
 | Subtitle generation and translation | macOS 26; language availability depends on macOS, which may download language models on first use |
 | Brightness+ | A compatible display with available extended brightness headroom |
 
-Intel Macs are not supported. iPhone and iPad support is planned, but only the
-Mac app is currently available.
+Intel Macs are not supported. Only the Mac app currently has a public binary download; the iOS and iPadOS app builds from source under [`Apps/Mobile`](Apps/Mobile/README.md).
 
 ## Build from source
 
@@ -120,10 +119,7 @@ intentionally excluded.
 Editable Icon Composer source and the deterministic static AppIcon export live
 in [`Design/AppIcon`](Design/AppIcon).
 
-The directory layout separates the Mac product, reusable-source candidates,
-and platform implementations. See [REPOSITORY_LAYOUT.md](REPOSITORY_LAYOUT.md)
-for ownership and build entry points. iPhone and iPad support is planned;
-only the Mac product currently builds, and no mobile app target is included.
+The directory layout separates the Mac and iOS products, shared media and networking modules, and platform implementations. See [REPOSITORY_LAYOUT.md](REPOSITORY_LAYOUT.md) for ownership and build entry points, and [`Apps/Mobile`](Apps/Mobile/README.md) for the iOS/iPadOS target.
 
 ## Distribution
 
