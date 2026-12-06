@@ -108,6 +108,31 @@ enum MainMenuBuilder {
         playMenu.addItem(withTitle: L("menu.play.backward30"), action: #selector(PlayerViewController.seekBackwardBigAction(_:)), keyEquivalent: "")
         playMenu.addItem(.separator())
 
+        let isZH = AppLanguage.effectiveLanguage(for: AppLanguage.current)?.hasPrefix("zh") == true
+        let modeTitle = isZH ? "播放模式" : "Playback Mode"
+        let modeItem = NSMenuItem(title: modeTitle, action: nil, keyEquivalent: "")
+        let modeMenu = NSMenu(title: modeTitle)
+        modeMenu.identifier = NSUserInterfaceItemIdentifier("sp.playbackMode")
+        modeMenu.delegate = trackMenuDelegate
+        modeMenu.autoenablesItems = false
+        let modeOptions: [(String, Int)] = isZH
+            ? [("单文件播放", SPPlaybackMode.single.rawValue),
+               ("顺序播放", SPPlaybackMode.sequential.rawValue),
+               ("随机播放", SPPlaybackMode.shuffle.rawValue)]
+            : [("Single File", SPPlaybackMode.single.rawValue),
+               ("Sequential", SPPlaybackMode.sequential.rawValue),
+               ("Shuffle", SPPlaybackMode.shuffle.rawValue)]
+        for (title, tag) in modeOptions {
+            let item = NSMenuItem(title: title,
+                                  action: #selector(AppDelegate.playbackModeAction(_:)),
+                                  keyEquivalent: "")
+            item.tag = tag
+            modeMenu.addItem(item)
+        }
+        modeItem.submenu = modeMenu
+        playMenu.addItem(modeItem)
+        playMenu.addItem(.separator())
+
         let turboItem = NSMenuItem(title: L("menu.turbo"), action: nil, keyEquivalent: "")
         let turboMenu = NSMenu(title: L("menu.turbo"))
         turboMenu.identifier = NSUserInterfaceItemIdentifier("sp.turbo")

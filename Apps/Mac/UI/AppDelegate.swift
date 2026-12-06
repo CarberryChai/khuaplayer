@@ -439,6 +439,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         SPTimelineStyleSettings.style = style
     }
 
+    @MainActor @objc func playbackModeAction(_ sender: NSMenuItem) {
+        guard let mode = SPPlaybackMode(rawValue: sender.tag) else { return }
+        SPPlaybackModeSettings.mode = mode
+    }
+
     @objc func languageAction(_ sender: NSMenuItem) {
         let target = sender.representedObject as? String
         guard target != AppLanguage.current else { return }

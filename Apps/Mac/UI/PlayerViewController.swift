@@ -86,6 +86,13 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
     private lazy var dragEffect = WindowDragEffect()
 
     private func handleVideoMouseDown(_ event: NSEvent) {
+        if isPlaylistDrawerOpen {
+            setPlaylistDrawerOpen(false, animated: true)
+            drawerDismissedByMouseDown = true
+            clickCandidate = nil
+            return
+        }
+        drawerDismissedByMouseDown = false
         noteVideoMouseDown(event)
         guard let core, core.hasEverPresentedThisSession, WindowDragEffect.enabled else { return }
 
@@ -174,6 +181,10 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
     private var hideControlsTimer: Timer?
     private var playbackCursor: SPPlaybackCursorController?
     private var isControlBarVisible = false
+    private var playlistDrawer: SPPlaylistDrawerView?
+    private var isPlaylistDrawerOpen = false
+    private var drawerDismissedByMouseDown = false
+    private var shuffleQueue = SPShuffleQueue()
 
     private var repeatTimer: Timer?
     private var repeatAction: (() -> Void)?
@@ -312,6 +323,10 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
         playerView.autoresizingMask = [.width, .height]
         playerView.onDoubleClick = { [weak self] in
             guard let self else { return }
+            if self.isPlaylistDrawerOpen || self.drawerDismissedByMouseDown {
+                self.drawerDismissedByMouseDown = false
+                return
+            }
 
             showControlsTemporarily()
             perform(.toggleFullscreen)
@@ -330,6 +345,17 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
             ensureCore()
         }
 
+        let modeToken = NotificationCenter.default.addObserver(
+            forName: SPPlaybackModeSettings.changed,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.shuffleQueue.sync(count: self.mediaList.count, currentIndex: self.currentMediaIndex)
+            }
+        }
+        observerTokens.append(modeToken)
     }
 
     private let deferCoreCreation: Bool
@@ -563,6 +589,7 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
 
         guard chromeInstalled else { return }
         chromePresenter?.layout(in: view.bounds)
+        playlistDrawer?.layout(in: view.bounds)
         if let idleHint, !idleHint.isHidden { layoutIdleHint() }
         if let overlay = compareOverlay, !overlay.isHidden { layoutCompareOverlay() }
         if let hud = turboHUD, !hud.isHidden { layoutTurboHUD() }
@@ -677,7 +704,9 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
         c.onVolume = { [weak self] pct in self?.perform(.setVolumePercent(pct)) }
         c.onVolumeBoostIntent = { [weak self] in self?.handleVolumeBoostIntent() }
         c.onMute = { [weak self] in self?.perform(.toggleMute) }
-        c.onFullscreen = { [weak self] in self?.perform(.toggleFullscreen) }
+        c.onPreviousMedia = { [weak self] in self?.perform(.previousMedia) }
+        c.onNextMedia = { [weak self] in self?.perform(.nextMedia) }
+        c.onToggleDrawer = { [weak self] in self?.togglePlaylistDrawer() }
         c.onRateSelected = { [weak self] rate in self?.perform(.setPlaybackRate(rate)) }
         c.onMotionSmoothingToggle = { [weak self] in
             self?.perform(.toggleFrameInterpolation)
@@ -688,6 +717,10 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
         c.damageSnapshotProvider = { [weak self] in self?.core?.damageSnapshot() }
         view.addSubview(c, positioned: .above, relativeTo: playerView)
         c.layoutChrome(in: view.bounds)
+        c.setDrawerOpen(isPlaylistDrawerOpen)
+        if let drawer = playlistDrawer {
+            view.addSubview(drawer, positioned: .above, relativeTo: c)
+        }
         chrome = c
         chromePresenter = c
 #if !SP_APP_STORE
@@ -985,7 +1018,10 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
 
     private func hideControls() {
         guard isControlBarVisible else { return }
-        if isScrubbing { armHideTimer(after: 1.0); return }
+        if isScrubbing || isPlaylistDrawerOpen || (chrome?.isVolumePopoverActive == true) {
+            armHideTimer(after: 1.0)
+            return
+        }
 
         if Self.useNewUI, let chrome, !chrome.isHidden, let win = view.window {
             let p = view.convert(win.mouseLocationOutsideOfEventStream, from: nil)
@@ -998,7 +1034,7 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
     }
 
     private func dismissControlsNow() {
-        guard isControlBarVisible, !Self.pinControls else { return }
+        guard isControlBarVisible, !Self.pinControls, !isPlaylistDrawerOpen else { return }
         hideControlsTimer?.invalidate()
         hideControlsTimer = nil
         isControlBarVisible = false
@@ -1062,7 +1098,7 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
 
     override func mouseExited(with event: NSEvent) {
 
-        guard isControlBarVisible, !isScrubbing, let win = view.window,
+        guard isControlBarVisible, !isScrubbing, !isPlaylistDrawerOpen, let win = view.window,
               !win.frame.contains(NSEvent.mouseLocation) else { return }
         if Self.dbg { NSLog("[Chrome] 指针离开窗口 → 隐藏") }
         dismissControlsNow()
@@ -1627,6 +1663,9 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
             url: url, incomingSecurityScopedGrant: incomingSecurityScopedGrant) {
             return
         }
+        if isPlaylistDrawerOpen {
+            setPlaylistDrawerOpen(false, animated: true)
+        }
         // A new session cannot inherit unfinished scrub or repeat state. Avoid
         // stopRepeat() here because it may resume playback in the outgoing
         // session and interfere with the incoming file.
@@ -1739,6 +1778,7 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
 
         mediaList = [url]
         currentMediaIndex = 0
+        syncPlaylistDrawerContent()
 
         externalSubtitleCandidates.removeAll()
         directoryAutoSubtitleCandidates.removeAll()
@@ -1876,6 +1916,7 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
             mediaList = list
             currentMediaIndex = 0
         }
+        syncPlaylistDrawerContent()
 
         scheduleDirectorySubtitleRanking(snapshot, for: mediaURL,
                                          generation: generation,
@@ -2238,9 +2279,12 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
             return
         }
         cancelTransientInteractions()
+        setPlaylistDrawerOpen(false, animated: false)
         directorySnapshot = nil
         mediaList.removeAll(keepingCapacity: false)
         currentMediaIndex = -1
+        shuffleQueue.reset()
+        syncPlaylistDrawerContent()
         externalSubtitleCandidates.removeAll()
         directoryAutoSubtitleCandidates.removeAll()
         activeExternalSubtitleURL = nil
@@ -2279,8 +2323,12 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
 #if SP_APP_STORE
         if requestPlaylistFolderAccessIfNeeded() { return }
 #endif
-        guard mediaList.count > 1 else { return }
-        let next = (currentMediaIndex + 1) % mediaList.count
+        guard let next = SPPlaybackProgression.manualNextIndex(
+            mode: SPPlaybackModeSettings.mode,
+            count: mediaList.count,
+            currentIndex: currentMediaIndex,
+            shuffle: &shuffleQueue
+        ) else { return }
         open(url: mediaList[next])
     }
 
@@ -2288,9 +2336,112 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
 #if SP_APP_STORE
         if requestPlaylistFolderAccessIfNeeded() { return }
 #endif
-        guard mediaList.count > 1 else { return }
-        let prev = (currentMediaIndex - 1 + mediaList.count) % mediaList.count
+        guard let prev = SPPlaybackProgression.manualPreviousIndex(
+            mode: SPPlaybackModeSettings.mode,
+            count: mediaList.count,
+            currentIndex: currentMediaIndex,
+            shuffle: &shuffleQueue
+        ) else { return }
         open(url: mediaList[prev])
+    }
+
+    private func ensurePlaylistDrawer() -> SPPlaylistDrawerView {
+        if let existing = playlistDrawer { return existing }
+        let drawer = SPPlaylistDrawerView(frame: .zero)
+        drawer.onSelectIndex = { [weak self] idx in
+            guard let self, idx >= 0, idx < self.mediaList.count else { return }
+            self.setPlaylistDrawerOpen(false, animated: true)
+            self.open(url: self.mediaList[idx])
+        }
+        drawer.onRefresh = { [weak self] in
+            self?.refreshPlaylistDrawerSnapshot()
+        }
+        drawer.onClose = { [weak self] in
+            self?.setPlaylistDrawerOpen(false, animated: true)
+        }
+        drawer.onRequestFolderAccess = { [weak self] in
+#if SP_APP_STORE
+            _ = self?.requestPlaylistFolderAccessIfNeeded()
+#else
+            self?.refreshPlaylistDrawerSnapshot()
+#endif
+        }
+        if let chrome {
+            view.addSubview(drawer, positioned: .above, relativeTo: chrome)
+        } else {
+            view.addSubview(drawer, positioned: .above, relativeTo: playerView)
+        }
+        drawer.layout(in: view.bounds)
+        playlistDrawer = drawer
+        return drawer
+    }
+
+    func togglePlaylistDrawer() {
+        setPlaylistDrawerOpen(!isPlaylistDrawerOpen, animated: true)
+    }
+
+    private func setPlaylistDrawerOpen(_ open: Bool, animated: Bool) {
+        isPlaylistDrawerOpen = open
+        chrome?.setDrawerOpen(open)
+        if open {
+            _ = ensurePlaylistDrawer()
+            syncPlaylistDrawerContent()
+            playlistDrawer?.setOpen(true, in: view.bounds, animated: animated)
+            showControlsTemporarily()
+            if directorySnapshot == nil {
+                refreshPlaylistDrawerSnapshot()
+            }
+        } else {
+            playlistDrawer?.setOpen(false, in: view.bounds, animated: animated)
+            if isControlBarVisible {
+                showControlsTemporarily()
+            }
+        }
+    }
+
+    private func syncPlaylistDrawerContent() {
+        shuffleQueue.sync(count: mediaList.count, currentIndex: currentMediaIndex)
+        guard let drawer = playlistDrawer else { return }
+        let dirName: String
+        if currentMediaIndex >= 0, currentMediaIndex < mediaList.count {
+            dirName = mediaList[currentMediaIndex].deletingLastPathComponent().lastPathComponent
+        } else if let dir = directorySnapshot?.directory {
+            dirName = dir.lastPathComponent
+        } else {
+            dirName = ""
+        }
+        drawer.update(
+            directoryName: dirName,
+            items: mediaList,
+            currentIndex: currentMediaIndex,
+            needsFolderAccess: playlistFolderAccessRequestable
+        )
+    }
+
+    private func refreshPlaylistDrawerSnapshot() {
+        guard hasMediaSession, currentMediaIndex >= 0, currentMediaIndex < mediaList.count else { return }
+        let mediaURL = mediaList[currentMediaIndex]
+#if SP_APP_STORE
+        if requestPlaylistFolderAccessIfNeeded() { return }
+#endif
+        guard SPFileAccess.mayScanAfterOpen(directory: mediaURL.deletingLastPathComponent()) else { return }
+        let generation = playlistScanGeneration
+        let uiLanguage = Bundle.main.preferredLocalizations.first ?? "en"
+        directorySnapshotRequest?.cancel()
+        directorySnapshotRequest = SPDirectoryMediaIndex.shared.requestSnapshot(
+            for: mediaURL.deletingLastPathComponent(),
+            mediaExtensions: Self.mediaExtensions,
+            forceRefresh: true
+        ) { [weak self] snapshot in
+            guard let self, self.playlistScanGeneration == generation, let snapshot else { return }
+            self.directorySnapshotRequest = nil
+            self.applyDirectorySnapshot(
+                snapshot,
+                for: mediaURL,
+                generation: generation,
+                uiLanguage: uiLanguage
+            )
+        }
     }
 
     private var playlistFolderAccessRequestable: Bool {
@@ -2377,6 +2528,18 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
         }
         if state == .ended {
             persistCompletedResumeState(core)
+            if let nextIndex = SPPlaybackProgression.nextIndexOnEnded(
+                mode: SPPlaybackModeSettings.mode,
+                count: mediaList.count,
+                currentIndex: currentMediaIndex,
+                shuffle: &shuffleQueue
+            ) {
+                let nextURL = mediaList[nextIndex]
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.core?.state == .ended else { return }
+                    self.open(url: nextURL)
+                }
+            }
         } else if state == .playing {
             resetResumeStateForReplayIfNeeded(core)
         }
@@ -4140,7 +4303,11 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
         }
 
         switch event.keyCode {
-        case 53: // PlayerView consumes key events, so handle fullscreen Escape here.
+        case 53: // PlayerView consumes key events, so handle Escape for drawer/fullscreen here.
+            if isPlaylistDrawerOpen {
+                setPlaylistDrawerOpen(false, animated: true)
+                return
+            }
             if view.window?.styleMask.contains(.fullScreen) == true {
                 toggleFullscreen()
             }

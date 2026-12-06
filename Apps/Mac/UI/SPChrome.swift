@@ -1291,699 +1291,288 @@ final class SPRollingDigitLabel: CALayer {
     }
 }
 
-final class SPVolumeControl: NSControl {
+/// Vertical hover/drag volume popover anchored above the mute button.
+final class SPVerticalVolumePopover: NSControl {
     var onBoostIntent: (() -> Void)?
-    var onExpansionChanged: ((_ expanded: Bool, _ animated: Bool) -> Void)?
+    var onHoverChanged: ((_ inside: Bool) -> Void)?
+    var onDragFinished: (() -> Void)?
 
     private enum Metric {
-        static let normalWidth: CGFloat = 80
-        static let compactNormalWidth: CGFloat = 44
-        static let boostWidth: CGFloat = 56
-        static let knob: CGFloat = 13
-        static let edgeHitPadding: CGFloat = 8
-        static let boostExitResistance: CGFloat = 3
-        static let height: CGFloat = 28
-        static let trackY: CGFloat = 18
-        static let collapseDelay: TimeInterval = 0.32
+        static let width: CGFloat = 40
+        static let height: CGFloat = 156
+        static let topLabelHeight: CGFloat = 18
+        static let bottomPadding: CGFloat = 16
+        static let topTrackPadding: CGFloat = 32
+        static let knobSize: CGFloat = 12
+        static let normalBoostSplitRatio: CGFloat = 0.66
+        static let boostThresholdRatio: CGFloat = 0.04
     }
 
-    // Fixed sRGB ramp from white to warm orange. Gamma-space interpolation
-    // avoids a gray midpoint and keeps boost color separate from app accents.
-    private static let boostRampStops: [(r: CGFloat, g: CGFloat, b: CGFloat)] = [
-        (1.0, 1.0, 1.0),                  // #FFFFFF
-        (1.0, 0xEF / 255, 0xC9 / 255),    // #FFEFC9
-        (1.0, 0xD9 / 255, 0x8E / 255),    // #FFD98E
-        (1.0, 0xB6 / 255, 0x5C / 255),    // #FFB65C
-        (1.0, 0x94 / 255, 0x40 / 255),    // #FF9440
-    ]
+    static let preferredSize = NSSize(width: Metric.width, height: Metric.height)
 
-    private static func boostColor(_ t: CGFloat) -> NSColor {
-        let x = min(0.9999, max(0, t)) * CGFloat(boostRampStops.count - 1)
-        let i = Int(x)
-        let f = x - CGFloat(i)
-        let a = boostRampStops[i], b = boostRampStops[i + 1]
-        func mix(_ u: CGFloat, _ v: CGFloat) -> CGFloat {
-            pow(pow(u, 2.2) * (1 - f) + pow(v, 2.2) * f, 1 / 2.2)
-        }
-        return NSColor(srgbRed: mix(a.r, b.r), green: mix(a.g, b.g),
-                       blue: mix(a.b, b.b), alpha: 1)
-    }
-
-    /// Begin above 100 percent at a visible warm-color floor.
-    private static let igniteFloor: CGFloat = 0.45
-
-    private static func temperature(_ boostRatio: CGFloat) -> CGFloat {
-        guard boostRatio > 0 else { return 0 }
-        return igniteFloor + (1 - igniteFloor) * pow(boostRatio, 0.8)
-    }
-
-    /// Sample five stops to approximate a continuous gradient.
-    private static func boostRampColors(from lo: CGFloat, to hi: CGFloat,
-                                        alpha: CGFloat = 1) -> [CGColor] {
-        (0...4).map {
-            boostColor(lo + (hi - lo) * CGFloat($0) / 4)
-                .withAlphaComponent(alpha).cgColor
-        }
-    }
-
-    private let normalRemainLayer = CALayer()
+    private let remainLayer = CALayer()
     private let normalFillLayer = CALayer()
-    private let boostRemainLayer = CAGradientLayer()
     private let boostFillLayer = CAGradientLayer()
     private let boundaryLayer = CALayer()
-    private let knobLayer = CAGradientLayer()
-    // Fade the percentage label when idle; roll digits for discrete changes.
-    private let statusContainer = CALayer()
-    private let statusLabel = SPRollingDigitLabel()
-    private var statusValue = 100
-    private var statusText = ""
-    private var statusIdleWorkItem: DispatchWorkItem?
-    private var statusTweenWorkItems: [DispatchWorkItem] = []
-    private var dragJustStarted = false
-    // Separate chevron layers support a staggered boost hint.
-    private let hintChevronLow = CAShapeLayer()
-    private let hintChevronHigh = CAShapeLayer()
-    private let hintSweepLayer = CAGradientLayer()
+    private let knobLayer = CALayer()
+    private let percentLabel: NSTextField = {
+        let label = NSTextField(labelWithString: "100%")
+        label.alignment = .center
+        label.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .semibold)
+        label.textColor = SPT.fgPrimary
+        label.isSelectable = false
+        label.refusesFirstResponder = true
+        return label
+    }()
 
     private(set) var volumePercent: Double = 100
+    private(set) var isMuted = false
     private(set) var boostUnlocked = false
-    private(set) var isVisuallyExpanded = false
-    private var boostPrompted = false
-    private var compact = false
+    private(set) var boostPrompted = false
+
     private var hovering = false
     private var dragging = false
     private var boostIntentSentForDrag = false
-    private var boostDragAnchorX: CGFloat?
-    private var boostDragAnchorValue: Double = 100
-    private var boostExitReleaseX: CGFloat?
     private var trackingAreaRef: NSTrackingArea?
-    private var collapseWorkItem: DispatchWorkItem?
 
-    var normalVisualWidth: CGFloat {
-        compact ? Metric.compactNormalWidth : Metric.normalWidth
-    }
-    var preferredVisualWidth: CGFloat {
-        Metric.edgeHitPadding + normalVisualWidth + Metric.boostWidth
-            + Metric.edgeHitPadding
-    }
-    var regularVisualWidth: CGFloat {
-        Metric.edgeHitPadding + Metric.normalWidth + Metric.boostWidth
-            + Metric.edgeHitPadding
-    }
-    var preferredVisualHeight: CGFloat { Metric.height }
-    var trackCenterOffset: CGFloat { Metric.trackY }
+    var isInteracting: Bool { dragging || hovering }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
+        layer?.cornerRadius = 12
+        layer?.backgroundColor = NSColor(white: 0.09, alpha: 0.90).cgColor
+        layer?.borderColor = SPT.strokeChip.cgColor
+        layer?.borderWidth = 1
+        layer?.shadowColor = NSColor.black.cgColor
+        layer?.shadowOpacity = 0.45
+        layer?.shadowRadius = 10
+        layer?.shadowOffset = CGSize(width: 0, height: -2)
 
-        let geometryKeys = ["bounds", "position", "transform", "opacity",
-                            "backgroundColor", "borderColor", "borderWidth",
-                            "cornerRadius", "colors"]
-        for l in [normalRemainLayer, normalFillLayer,
-                  boostRemainLayer, boostFillLayer, boundaryLayer, knobLayer,
-                  statusContainer, statusLabel,
-                  hintChevronLow, hintChevronHigh, hintSweepLayer] {
-            l.actions = Dictionary(uniqueKeysWithValues: geometryKeys.map { ($0, NSNull()) })
-        }
+        let noAnimActions: [String: CAAction] = [
+            "bounds": NSNull(),
+            "position": NSNull(),
+            "opacity": NSNull(),
+            "backgroundColor": NSNull(),
+            "colors": NSNull(),
+            "hidden": NSNull()
+        ]
 
-        normalRemainLayer.backgroundColor = SPT.trackRemain.cgColor
+        remainLayer.backgroundColor = SPT.trackRemain.cgColor
         normalFillLayer.backgroundColor = NSColor.white.cgColor
 
-        for g in [boostRemainLayer, boostFillLayer] {
-            g.startPoint = CGPoint(x: 0, y: 0.5)
-            g.endPoint = CGPoint(x: 1, y: 0.5)
-            g.anchorPoint = CGPoint(x: 0, y: 0.5)
-        }
-        // Preview the same color ramp used by the active boost track.
-        boostRemainLayer.colors = Self.boostRampColors(from: Self.igniteFloor,
-                                                       to: 1, alpha: 0.28)
-        boostRemainLayer.opacity = 0
-        boostFillLayer.opacity = 0
+        boostFillLayer.colors = [
+            NSColor(srgbRed: 1.0, green: 0xEF / 255, blue: 0xC9 / 255, alpha: 1).cgColor,
+            SPT.turboAccentColor.cgColor,
+            NSColor(srgbRed: 1.0, green: 0x94 / 255, blue: 0x40 / 255, alpha: 1).cgColor
+        ]
+        boostFillLayer.startPoint = CGPoint(x: 0.5, y: 0)
+        boostFillLayer.endPoint = CGPoint(x: 0.5, y: 1)
 
-        boundaryLayer.backgroundColor = NSColor.white.withAlphaComponent(0.72).cgColor
-        boundaryLayer.opacity = 0
+        boundaryLayer.backgroundColor = NSColor.white.withAlphaComponent(0.75).cgColor
+        boundaryLayer.isHidden = true
 
-        knobLayer.colors = [NSColor.white.cgColor, NSColor.white.cgColor]
-        knobLayer.startPoint = CGPoint(x: 0, y: 0)
-        knobLayer.endPoint = CGPoint(x: 1, y: 1)
-        knobLayer.cornerRadius = Metric.knob / 2
-        knobLayer.borderColor = NSColor.white.withAlphaComponent(0.68).cgColor
+        knobLayer.backgroundColor = NSColor.white.cgColor
+        knobLayer.cornerRadius = Metric.knobSize / 2
+        knobLayer.borderColor = NSColor(white: 0, alpha: 0.25).cgColor
         knobLayer.borderWidth = 0.5
 
-        statusContainer.addSublayer(statusLabel)
-        statusContainer.opacity = 0
-
-        // Keep the three-stop sweep inside its own bounds without a mask.
-        hintSweepLayer.startPoint = CGPoint(x: 0, y: 0.5)
-        hintSweepLayer.endPoint = CGPoint(x: 1, y: 0.5)
-        hintSweepLayer.colors = [NSColor.white.withAlphaComponent(0).cgColor,
-                                 NSColor.white.withAlphaComponent(0.38).cgColor,
-                                 NSColor.white.withAlphaComponent(0).cgColor]
-        hintSweepLayer.locations = [0, 0.5, 1]
-        hintSweepLayer.opacity = 0
-
-        for chevron in [hintChevronLow, hintChevronHigh] {
-            let p = CGMutablePath()
-            p.move(to: CGPoint(x: 0, y: 0))
-            p.addLine(to: CGPoint(x: 5.5, y: 4.5))
-            p.addLine(to: CGPoint(x: 11, y: 0))
-            chevron.path = p
-            chevron.bounds = CGRect(x: 0, y: 0, width: 11, height: 4.5)
-            chevron.strokeColor = Self.boostHintColor.cgColor
-            chevron.fillColor = nil
-            chevron.lineWidth = 2
-            chevron.lineCap = .round
-            chevron.lineJoin = .round
-            chevron.opacity = 0
-        }
-
-        for l in [normalRemainLayer, normalFillLayer,
-                  boostRemainLayer, hintSweepLayer, boostFillLayer,
-                  boundaryLayer, knobLayer, statusContainer,
-                  hintChevronLow, hintChevronHigh] {
+        for l in [remainLayer, normalFillLayer, boostFillLayer, boundaryLayer, knobLayer] {
+            l.actions = noAnimActions
             layer?.addSublayer(l)
         }
-        refreshHint(animated: false)
+        addSubview(percentLabel)
 
         setAccessibilityElement(true)
         setAccessibilityRole(.slider)
         setAccessibilityLabel(L("chrome.volume.a11y.label"))
         setAccessibilityMinValue(NSNumber(value: 0))
-        updateAccessibility()
-        updateColors()
+        updateReadoutAndColors()
     }
+
     required init?(coder: NSCoder) { fatalError() }
 
     override var acceptsFirstResponder: Bool { false }
     override var mouseDownCanMoveWindow: Bool { false }
 
-    override func viewDidChangeBackingProperties() {
-        super.viewDidChangeBackingProperties()
-        let s = window?.backingScaleFactor ?? 2
-        statusLabel.updateContentsScale(s)
-        hintChevronLow.contentsScale = s
-        hintChevronHigh.contentsScale = s
+    func setValue(_ pct: Double, animated: Bool = false) {
+        let clamped = max(0, min(boostUnlocked ? 500 : 100, pct.isFinite ? pct : 0))
+        guard abs(clamped - volumePercent) > 0.0001 else { return }
+        volumePercent = clamped
+        updateReadoutAndColors()
+        needsLayout = true
+        layoutSubtreeIfNeeded()
     }
 
-    func setCompact(_ compact: Bool) {
-        guard compact != self.compact else { return }
-        self.compact = compact
+    func setMuted(_ muted: Bool) {
+        guard muted != isMuted else { return }
+        isMuted = muted
+        updateReadoutAndColors()
         needsLayout = true
+        layoutSubtreeIfNeeded()
     }
 
     func setBoostUnlocked(_ unlocked: Bool) {
         guard unlocked != boostUnlocked else { return }
         boostUnlocked = unlocked
-        if !unlocked, dragging {
-            // A drag that returns to 100 percent cannot unlock again.
-            boostIntentSentForDrag = true
+        if !unlocked && volumePercent > 100 {
+            volumePercent = 100
         }
         if unlocked {
-            setBoostPrompted(false)
-        } else if volumePercent > 100 {
-            setValue(100, notify: false, directManipulation: false)
+            boostPrompted = false
         }
-        refreshHint(animated: true)
-        updateAccessibility()
+        updateReadoutAndColors()
+        needsLayout = true
+        layoutSubtreeIfNeeded()
     }
 
     func setBoostPrompted(_ prompted: Bool) {
         let next = prompted && !boostUnlocked && volumePercent >= 100
         guard next != boostPrompted else { return }
-        let emphasize = next && !boostPrompted
         boostPrompted = next
-        refreshHint(animated: true, emphasize: emphasize)
-        updateStatusVisibility(animated: true)
-        updateAccessibility()
+        toolTip = boostPrompted ? L("chrome.volume.boost.prompt") : nil
+        updateReadoutAndColors()
     }
 
-    func setValue(_ pct: Double, animated: Bool = false) {
-        setValue(pct, notify: false, directManipulation: !animated)
+    func playBoostInvitation() {
+        updateReadoutAndColors()
     }
 
-    private var maximumValue: Double { boostUnlocked ? 500 : 100 }
-
-    private func setValue(_ pct: Double, notify: Bool, directManipulation: Bool) {
-        let next = max(0, min(maximumValue, pct.isFinite ? pct : 0))
-        guard abs(next - volumePercent) > 0.0001 else { return }
-        volumePercent = next
-        if next < 100 { setBoostPrompted(false) }
-        updateExpansionForValue(directManipulation: directManipulation)
+    func cancelInteraction() {
+        dragging = false
+        hovering = false
+        boostIntentSentForDrag = false
         needsLayout = true
-        layoutSubtreeIfNeeded()
-        updateColors()
-        refreshHint(animated: true)
-        updateAccessibility()
-        if notify { sendAction(action, to: target) }
     }
 
-    private func updateExpansionForValue(directManipulation: Bool) {
-        if volumePercent > 100 {
-            collapseWorkItem?.cancel()
-            collapseWorkItem = nil
-            // Pointer values track directly; only the first expansion animates.
-            setExpanded(true, animated: !directManipulation || dragging)
-        } else if isVisuallyExpanded {
-            if dragging { return }
-            scheduleCollapse(delay: directManipulation ? 0.18 : Metric.collapseDelay)
-        }
-    }
-
-    private func scheduleCollapse(delay: TimeInterval) {
-        collapseWorkItem?.cancel()
-        let work = DispatchWorkItem { [weak self] in
-            guard let self, self.volumePercent <= 100, !self.dragging else { return }
-            self.setExpanded(false, animated: true)
-        }
-        collapseWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
-    }
-
-    private func setExpanded(_ expanded: Bool, animated: Bool) {
-        guard expanded != isVisuallyExpanded else { return }
-        isVisuallyExpanded = expanded
-        if expanded { setBoostPrompted(false) }
-        onExpansionChanged?(expanded, animated && !reduceMotion)
-        needsLayout = true
-        layoutSubtreeIfNeeded()
-        updateBoostAppearance(animated: animated)
+    private func trackGeometry() -> (bottomY: CGFloat, topY: CGFloat, trackH: CGFloat, centerX: CGFloat) {
+        let b = bounds
+        let bottomY = Metric.bottomPadding
+        let topY = max(bottomY + 24, b.height - Metric.topTrackPadding)
+        return (bottomY, topY, topY - bottomY, b.width / 2)
     }
 
     override func layout() {
         super.layout()
-        let trackX = Metric.edgeHitPadding
-        let normalW = normalVisualWidth
-        let boundaryX = trackX + normalW
-        let trackY = Metric.trackY
-        let trackH: CGFloat = dragging ? 7 : (hovering ? 6 : 4)
+        let b = bounds
+        let (bottomY, _, trackH, cx) = trackGeometry()
+        percentLabel.frame = NSRect(x: 2, y: b.height - Metric.topLabelHeight - 6,
+                                    width: max(0, b.width - 4), height: Metric.topLabelHeight)
+
+        let trackW: CGFloat = dragging ? 6 : (hovering ? 5 : 4)
         let normalRatio = CGFloat(max(0, min(1, volumePercent / 100)))
         let boostRatio = CGFloat(max(0, min(1, (volumePercent - 100) / 400)))
-        let knobX = volumePercent <= 100
-            ? trackX + normalW * normalRatio
-            : boundaryX + Metric.boostWidth * boostRatio
+
+        let normalMaxH = boostUnlocked ? floor(trackH * Metric.normalBoostSplitRatio) : trackH
+        let boundaryY = bottomY + normalMaxH
+        let boostMaxH = max(0, trackH - normalMaxH)
+
+        let activeNormalH = isMuted ? 0 : normalMaxH * normalRatio
+        let activeBoostH = (boostUnlocked && !isMuted && volumePercent > 100)
+            ? boostMaxH * boostRatio
+            : 0
+        let knobY: CGFloat = {
+            if isMuted { return bottomY }
+            if boostUnlocked && volumePercent > 100 {
+                return boundaryY + boostMaxH * boostRatio
+            }
+            return bottomY + normalMaxH * normalRatio
+        }()
 
         noAnim {
-            normalRemainLayer.frame = CGRect(x: trackX, y: trackY - trackH / 2,
-                                             width: normalW, height: trackH)
-            normalRemainLayer.cornerRadius = trackH / 2
-            normalFillLayer.frame = CGRect(x: trackX, y: trackY - trackH / 2,
-                                           width: normalW * normalRatio, height: trackH)
-            normalFillLayer.cornerRadius = trackH / 2
+            remainLayer.frame = CGRect(x: cx - trackW / 2, y: bottomY, width: trackW, height: trackH)
+            remainLayer.cornerRadius = trackW / 2
 
-            boostRemainLayer.bounds = CGRect(x: 0, y: 0,
-                                             width: Metric.boostWidth, height: trackH)
-            boostRemainLayer.position = CGPoint(x: boundaryX, y: trackY)
-            boostRemainLayer.cornerRadius = trackH / 2
-            boostFillLayer.bounds = CGRect(x: 0, y: 0,
-                                           width: Metric.boostWidth * boostRatio,
-                                           height: trackH)
-            boostFillLayer.position = CGPoint(x: boundaryX, y: trackY)
-            boostFillLayer.cornerRadius = trackH / 2
+            normalFillLayer.frame = CGRect(x: cx - trackW / 2, y: bottomY, width: trackW, height: activeNormalH)
+            normalFillLayer.cornerRadius = trackW / 2
 
-            boundaryLayer.frame = CGRect(x: boundaryX - 0.5, y: trackY - 6,
-                                         width: 1, height: 12)
-            knobLayer.frame = CGRect(x: knobX - Metric.knob / 2,
-                                     y: trackY - Metric.knob / 2,
-                                     width: Metric.knob, height: Metric.knob)
+            boostFillLayer.isHidden = activeBoostH <= 0
+            boostFillLayer.frame = CGRect(x: cx - trackW / 2, y: boundaryY, width: trackW, height: activeBoostH)
+            boostFillLayer.cornerRadius = trackW / 2
 
-            statusContainer.frame = CGRect(x: trackX, y: 0, width: normalW, height: 11)
-            if !NSEqualRects(statusLabel.frame, statusContainer.bounds) {
-                statusLabel.frame = statusContainer.bounds
-                statusLabel.relayoutSlots()
-            }
-            hintSweepLayer.frame = CGRect(x: boundaryX, y: trackY - trackH / 2,
-                                          width: Metric.boostWidth, height: trackH)
-            hintSweepLayer.cornerRadius = trackH / 2
-            let hintCX = boundaryX + Metric.boostWidth / 2
-            // Center the stacked upward chevrons on the track.
-            hintChevronLow.position = CGPoint(x: hintCX, y: trackY - 2.75)
-            hintChevronHigh.position = CGPoint(x: hintCX, y: trackY + 2.75)
+            boundaryLayer.isHidden = !boostUnlocked
+            boundaryLayer.frame = CGRect(x: cx - 5, y: boundaryY - 0.5, width: 10, height: 1)
+
+            knobLayer.frame = CGRect(
+                x: cx - Metric.knobSize / 2,
+                y: knobY - Metric.knobSize / 2,
+                width: Metric.knobSize,
+                height: Metric.knobSize
+            )
         }
     }
 
-    private func updateColors() {
-        let boostRatio = CGFloat(max(0, min(1, (volumePercent - 100) / 400)))
-        let temp = Self.temperature(boostRatio)
-        let current = Self.boostColor(temp)
-        let highContrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
-        noAnim {
-            // Fill from the warm floor to the current boost color.
-            boostFillLayer.colors = Self.boostRampColors(from: Self.igniteFloor,
-                                                         to: temp)
-            knobLayer.colors = volumePercent > 100
-                ? [Self.boostColor(max(Self.igniteFloor, temp - 0.2)).cgColor,
-                   current.cgColor]
-                : [NSColor.white.cgColor, NSColor.white.cgColor]
-            knobLayer.borderWidth = highContrast ? 1.5 : 0.5
-        }
-        let statusColor = volumePercent > 100
-            ? current.cgColor
-            : NSColor.white.withAlphaComponent(highContrast ? 1 : 0.82).cgColor
-        setStatusValue(Int(volumePercent.rounded()), color: statusColor)
-        updateStatusVisibility(animated: true, changed: true)
-    }
-
-    // Percentage label visibility and digit transitions.
-
-    /// Show while interacting, boosted, or prompted, then fade after 0.9 seconds.
-    private var statusShouldShow: Bool {
-        hovering || dragging || volumePercent > 100 || boostPrompted
-    }
-
-    private func updateStatusVisibility(animated: Bool, changed: Bool = false) {
-        // Offscreen assignments do not reveal the label.
-        if changed, window != nil, statusContainer.opacity == 0, !statusShouldShow {
-            // Reveal keyboard-driven changes before starting the idle timer.
-            setOpacity(statusContainer, to: 1, animated: animated)
-        } else if statusShouldShow {
-            setOpacity(statusContainer, to: 1, animated: animated)
-        }
-        statusIdleWorkItem?.cancel()
-        if statusShouldShow { return }
-        let work = DispatchWorkItem { [weak self] in
-            guard let self, !self.statusShouldShow else { return }
-            self.setOpacity(self.statusContainer, to: 0, animated: true)
-        }
-        statusIdleWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.9, execute: work)
-    }
-
-    /// Roll discrete changes by digit. Dragging, hidden state, and Reduced Motion
-    /// update immediately; a large initial click uses two intermediate values.
-    private func setStatusValue(_ value: Int, color: CGColor) {
-        let text = "\(value)%"
-        guard text != statusText else {
-            statusLabel.setColor(color)
-            return
-        }
-        let previous = statusValue
-        statusValue = value
-        statusText = text
-        cancelStatusTween()
-        let silent = reduceMotion || statusContainer.opacity == 0
-        let bigJumpOnPress = dragJustStarted && abs(value - previous) >= 15
-        if silent || (dragging && !bigJumpOnPress) {
-            statusLabel.setText(text, color: color,
-                                increasing: value > previous, animated: false)
-            return
-        }
-        if bigJumpOnPress {
-            rollStatusValue(from: previous, to: value, color: color)
-            return
-        }
-        statusLabel.setText(text, color: color,
-                            increasing: value > previous, animated: true)
-    }
-
-    /// Animate two ease-out intermediate values at 45-millisecond intervals.
-    private func rollStatusValue(from: Int, to: Int, color: CGColor) {
-        let steps: [Double] = [0.45, 0.8, 1.0]
-        var last = from
-        for (i, t) in steps.enumerated() {
-            let eased = 1 - (1 - t) * (1 - t)
-            let v = from + Int((Double(to - from) * eased).rounded())
-            guard v != last else { continue }
-            let prev = last
-            last = v
-            let work = DispatchWorkItem { [weak self] in
-                guard let self else { return }
-                self.statusText = "\(v)%"
-                self.statusValue = v
-                self.statusLabel.setText("\(v)%", color: color,
-                                         increasing: v > prev, animated: true)
-            }
-            statusTweenWorkItems.append(work)
-            DispatchQueue.main.asyncAfter(deadline: .now() + Double(i) * 0.045,
-                                          execute: work)
-        }
-    }
-
-    private func cancelStatusTween() {
-        for w in statusTweenWorkItems { w.cancel() }
-        statusTweenWorkItems.removeAll()
-    }
-
-    private var reduceMotion: Bool {
-        NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-    }
-
-    // Use the boost ramp's amber stop for hint chevrons.
-    private static let boostHintColor = NSColor(srgbRed: 1.0,
-                                                 green: 0xB6 / 255,
-                                                 blue: 0x5C / 255,
-                                                 alpha: 1)
-
-    private func updateBoostAppearance(animated: Bool) {
-        // Keep the preview track visible while prompted but collapsed.
-        let target: Float = isVisuallyExpanded ? 1 : (boostPrompted ? 0.5 : 0)
-        for l in [boostRemainLayer, boundaryLayer] {
-            setOpacity(l, to: target, animated: animated)
-        }
-        setOpacity(boostFillLayer, to: (isVisuallyExpanded && volumePercent > 100) ? 1 : 0,
-                   animated: animated)
-
-        guard isVisuallyExpanded, animated, !reduceMotion else { return }
-        let reveal = CABasicAnimation(keyPath: "transform.scale.x")
-        reveal.fromValue = 0.001
-        reveal.toValue = 1
-        reveal.duration = 0.20
-        reveal.timingFunction = CAMediaTimingFunction(controlPoints: 0.2, 0.9, 0.25, 1)
-        reveal.isRemovedOnCompletion = true
-        boostRemainLayer.add(reveal, forKey: "boostReveal")
-        boostFillLayer.add(reveal, forKey: "boostReveal")
-
-        let pop = CABasicAnimation(keyPath: "transform.scale")
-        pop.fromValue = 0.78
-        pop.toValue = 1
-        pop.duration = 0.18
-        pop.timingFunction = CAMediaTimingFunction(controlPoints: 0.2, 0.9, 0.25, 1)
-        pop.isRemovedOnCompletion = true
-        knobLayer.add(pop, forKey: "boostEntry")
-    }
-
-    private func setOpacity(_ targetLayer: CALayer, to value: Float, animated: Bool) {
-        let from = targetLayer.presentation()?.opacity ?? targetLayer.opacity
-        noAnim { targetLayer.opacity = value }
-        guard animated, !reduceMotion, abs(from - value) > 0.001 else {
-            targetLayer.removeAnimation(forKey: "stateOpacity")
-            return
-        }
-        let a = CABasicAnimation(keyPath: "opacity")
-        a.fromValue = from
-        a.toValue = value
-        a.duration = value > from ? 0.17 : 0.12
-        a.timingFunction = CAMediaTimingFunction(name: .easeOut)
-        a.isRemovedOnCompletion = true
-        targetLayer.add(a, forKey: "stateOpacity")
-    }
-
-    private var isAtBoostBoundary: Bool {
-        !boostUnlocked && volumePercent >= 100
-    }
-
-    private func refreshHint(animated: Bool, emphasize: Bool = false) {
-        // Show text only after an explicit attempt to cross the boundary.
-        toolTip = boostPrompted && isAtBoostBoundary
-            ? L("chrome.volume.boost.prompt") : nil
-        updateHintAppearance(animated: animated, emphasize: emphasize)
-    }
-
-    // Hover gives a subtle hint; a boundary attempt reveals the full prompt.
-    private func updateHintAppearance(animated: Bool, emphasize: Bool = false) {
-        let target: Float
-        if boostPrompted {
-            target = 1
-        } else if isAtBoostBoundary && hovering {
-            target = 0.10
+    private func updateReadoutAndColors() {
+        let shown = isMuted ? 0 : Int(volumePercent.rounded())
+        percentLabel.stringValue = "\(shown)%"
+        if !isMuted && volumePercent > 100 {
+            percentLabel.textColor = SPT.turboAccentColor
+            knobLayer.backgroundColor = SPT.turboAccentColor.cgColor
+        } else if boostPrompted && !isMuted {
+            percentLabel.textColor = SPT.turboAccentColor
+            knobLayer.backgroundColor = NSColor.white.cgColor
+        } else if isMuted {
+            percentLabel.textColor = SPT.fgSecondary
+            knobLayer.backgroundColor = NSColor(white: 0.78, alpha: 1).cgColor
         } else {
-            target = 0
+            percentLabel.textColor = SPT.fgPrimary
+            knobLayer.backgroundColor = NSColor.white.cgColor
         }
-
-        // Prompt state controls the preview; expansion controls full intensity.
-        if !isVisuallyExpanded {
-            let ghost: Float = boostPrompted ? 0.5 : 0
-            setOpacity(boostRemainLayer, to: ghost, animated: animated)
-            setOpacity(boundaryLayer, to: ghost, animated: animated)
-        }
-
-        let chevrons = [hintChevronLow, hintChevronHigh]
-        if emphasize, animated, !reduceMotion {
-            // Stagger the chevrons by 60 milliseconds with a short overshoot.
-            for (i, c) in chevrons.enumerated() {
-                c.removeAnimation(forKey: "hintFade")
-                c.removeAnimation(forKey: "hintRise")
-                noAnim { c.opacity = target }
-                let begin = CACurrentMediaTime() + Double(i) * 0.06
-                let rise = CAKeyframeAnimation(keyPath: "transform.translation.y")
-                rise.values = [-4, 0.8, 0]
-                rise.keyTimes = [0, 0.7, 1]
-                rise.duration = 0.22
-                rise.timingFunction = CAMediaTimingFunction(name: .easeOut)
-                rise.beginTime = begin
-                rise.fillMode = .backwards
-                rise.isRemovedOnCompletion = true
-                c.add(rise, forKey: "hintRise")
-                let fade = CABasicAnimation(keyPath: "opacity")
-                fade.fromValue = 0
-                fade.toValue = 1
-                fade.duration = 0.18
-                fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
-                fade.beginTime = begin
-                fade.fillMode = .backwards
-                fade.isRemovedOnCompletion = true
-                c.add(fade, forKey: "hintFade")
-            }
-            // Defer the sweep until the key or pointer is released.
-            return
-        }
-        for c in chevrons {
-            // Sample presentation values before replacing active animations.
-            let from = c.presentation()?.opacity ?? c.opacity
-            c.removeAnimation(forKey: "hintFade")
-            c.removeAnimation(forKey: "hintRise")
-            noAnim { c.opacity = target }
-            guard animated, !reduceMotion, abs(from - target) > 0.001 else { continue }
-            let fade = CABasicAnimation(keyPath: "opacity")
-            fade.fromValue = from
-            fade.toValue = target
-            fade.duration = target > from ? 0.16 : 0.12
-            fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            fade.isRemovedOnCompletion = true
-            c.add(fade, forKey: "hintFade")
-        }
+        setAccessibilityMaxValue(NSNumber(value: boostUnlocked ? 500 : 100))
+        setAccessibilityValue(NSNumber(value: isMuted ? 0 : volumePercent))
+        setAccessibilityValueDescription("\(shown)%")
     }
 
-    /// Play the one-shot sweep when a prompted interaction is released.
-    func playBoostInvitation() {
-        guard boostPrompted, !boostUnlocked, !reduceMotion else { return }
-        runHintSweep()
-    }
+    private func applyPointerY(_ y: CGFloat) {
+        let (bottomY, _, trackH, _) = trackGeometry()
+        guard trackH > 0 else { return }
 
-    /// Move a one-shot three-stop highlight through the preview track.
-    private func runHintSweep() {
-        hintSweepLayer.removeAnimation(forKey: "sweep")
-        hintSweepLayer.removeAnimation(forKey: "sweepFade")
-        let travel = CABasicAnimation(keyPath: "locations")
-        travel.fromValue = [-0.6, -0.3, 0]
-        travel.toValue = [1, 1.3, 1.6]
-        travel.duration = 0.35
-        travel.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-        travel.isRemovedOnCompletion = true
-        hintSweepLayer.add(travel, forKey: "sweep")
-        let flash = CAKeyframeAnimation(keyPath: "opacity")
-        flash.values = [0, 1, 1, 0]
-        flash.keyTimes = [0, 0.25, 0.75, 1]
-        flash.duration = 0.35
-        flash.isRemovedOnCompletion = true
-        hintSweepLayer.add(flash, forKey: "sweepFade")
-    }
-
-    private func updateAccessibility() {
-        let pct = Int(volumePercent.rounded())
-        let valueText = volumePercent > 100
-            ? "\(pct)% · \(L("chrome.volume.boost.active"))"
-            : "\(pct)%"
-        setAccessibilityValue(NSNumber(value: volumePercent))
-        setAccessibilityValueDescription(valueText)
-        setAccessibilityMaxValue(NSNumber(value: maximumValue))
-        if boostPrompted && isAtBoostBoundary {
-            setAccessibilityHelp(L("chrome.volume.boost.prompt"))
-        } else if volumePercent >= 500 {
-            setAccessibilityHelp(L("chrome.volume.boost.max"))
-        } else if volumePercent > 100 {
-            setAccessibilityHelp(L("chrome.volume.boost.active"))
-        } else {
-            setAccessibilityHelp(nil)
-        }
-    }
-
-    private func sendBoostIntentIfNeeded() {
-        guard !boostUnlocked else { return }
-        setBoostPrompted(true)
-        onBoostIntent?()
-    }
-
-    private func value(at x: CGFloat) -> Double {
-        let normalW = normalVisualWidth
-        let trackX = x - Metric.edgeHitPadding
-        if trackX <= normalW || !boostUnlocked {
-            return max(0, min(100, Double(trackX / max(normalW, 1)) * 100))
-        }
-        let boostRatio = max(0, min(1, (trackX - normalW) / Metric.boostWidth))
-        return 100 + Double(boostRatio) * 400
-    }
-
-    /// Apply three points of resistance at 100 percent, then map continuously
-    /// through the normal range.
-    private func applyBoostExitValue(_ x: CGFloat, boundaryX: CGFloat) {
-        let releaseX = boundaryX - Metric.boostExitResistance
-        boostExitReleaseX = releaseX
-        // Once exit begins, this gesture cannot re-enter boost.
-        boostIntentSentForDrag = true
-        applyPostBoostExitValue(x, releaseX: releaseX)
-    }
-
-    private func applyPostBoostExitValue(_ x: CGFloat, releaseX: CGFloat) {
-        if x >= releaseX {
-            setValue(100, notify: true, directManipulation: true)
-            return
-        }
-        let normalStartX = Metric.edgeHitPadding
-        let ratio = (x - normalStartX) / max(releaseX - normalStartX, 1)
-        setValue(Double(max(0, min(1, ratio))) * 100,
-                 notify: true, directManipulation: true)
-    }
-
-    private func applyPointerValue(_ x: CGFloat) {
-        if let releaseX = boostExitReleaseX {
-            applyPostBoostExitValue(x, releaseX: releaseX)
-            return
-        }
-        if boostUnlocked, let anchorX = boostDragAnchorX {
-            // Anchor an unlocking drag at 105 percent to avoid a layout jump.
-            let delta = Double((x - anchorX) / Metric.boostWidth) * 400
-            let candidate = boostDragAnchorValue + delta
-            if candidate > 100 {
-                setValue(candidate, notify: true, directManipulation: true)
-            } else {
-                let boundaryX = anchorX
-                    + CGFloat((100 - boostDragAnchorValue) / 400) * Metric.boostWidth
-                applyBoostExitValue(x, boundaryX: boundaryX)
-            }
-            return
-        }
-        if boostUnlocked {
-            let candidate = value(at: x)
-            if candidate > 100 {
-                setValue(candidate, notify: true, directManipulation: true)
-            } else {
-                applyBoostExitValue(x,
-                                    boundaryX: Metric.edgeHitPadding + normalVisualWidth)
-            }
-            return
-        }
-        let trackX = x - Metric.edgeHitPadding
-        if !boostUnlocked && volumePercent >= 100 && trackX > normalVisualWidth + 4 {
-            if !boostIntentSentForDrag {
-                boostIntentSentForDrag = true
-                sendBoostIntentIfNeeded()
-                if boostUnlocked {
-                    boostDragAnchorX = x
-                    boostDragAnchorValue = volumePercent
+        if !boostUnlocked {
+            let ratio = Double((y - bottomY) / trackH)
+            if ratio > 1.0 + Double(Metric.boostThresholdRatio), volumePercent >= 100 {
+                if !boostIntentSentForDrag {
+                    boostIntentSentForDrag = true
+                    setBoostPrompted(true)
+                    onBoostIntent?()
                 }
+                return
             }
+            let next = max(0, min(100, ratio * 100))
+            setValueAndNotify(next)
             return
         }
-        setValue(value(at: x), notify: true, directManipulation: true)
+
+        let normalMaxH = floor(trackH * Metric.normalBoostSplitRatio)
+        let boundaryY = bottomY + normalMaxH
+        let boostMaxH = max(1, trackH - normalMaxH)
+        let next: Double
+        if y <= boundaryY {
+            next = max(0, min(100, Double((y - bottomY) / max(1, normalMaxH)) * 100))
+        } else {
+            next = 100 + max(0, min(1, Double((y - boundaryY) / boostMaxH))) * 400
+        }
+        setValueAndNotify(next)
+    }
+
+    private func setValueAndNotify(_ pct: Double) {
+        let upper = boostUnlocked ? 500.0 : 100.0
+        let next = max(0, min(upper, pct.isFinite ? pct : 0))
+        volumePercent = next
+        if next < 100 { boostPrompted = false }
+        updateReadoutAndColors()
+        needsLayout = true
+        layoutSubtreeIfNeeded()
+        sendAction(action, to: target)
     }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         if let a = trackingAreaRef { removeTrackingArea(a) }
-        let a = NSTrackingArea(rect: .zero,
-                               options: [.activeInActiveApp, .inVisibleRect,
-                                         .mouseEnteredAndExited], owner: self)
+        let a = NSTrackingArea(
+            rect: .zero,
+            options: [.activeInActiveApp, .inVisibleRect, .mouseEnteredAndExited],
+            owner: self
+        )
         addTrackingArea(a)
         trackingAreaRef = a
     }
@@ -1991,79 +1580,48 @@ final class SPVolumeControl: NSControl {
     override func mouseEntered(with event: NSEvent) {
         hovering = true
         needsLayout = true
-        refreshHint(animated: true)
-        updateStatusVisibility(animated: true)
+        onHoverChanged?(true)
     }
+
     override func mouseExited(with event: NSEvent) {
         hovering = false
         if !dragging { needsLayout = true }
-        refreshHint(animated: true)
-        updateStatusVisibility(animated: true)
+        onHoverChanged?(false)
     }
+
     override func mouseDown(with event: NSEvent) {
         guard isEnabled else { return }
         dragging = true
         boostIntentSentForDrag = false
-        boostDragAnchorX = nil
-        boostExitReleaseX = nil
         needsLayout = true
-        updateStatusVisibility(animated: true)
-        // Animate a large initial jump; subsequent drag events update directly.
-        dragJustStarted = true
-        applyPointerValue(convert(event.locationInWindow, from: nil).x)
-        dragJustStarted = false
+        applyPointerY(convert(event.locationInWindow, from: nil).y)
     }
+
     override func mouseDragged(with event: NSEvent) {
         guard dragging else { return }
-        applyPointerValue(convert(event.locationInWindow, from: nil).x)
+        applyPointerY(convert(event.locationInWindow, from: nil).y)
     }
+
     override func mouseUp(with event: NSEvent) {
         guard dragging else { return }
-        applyPointerValue(convert(event.locationInWindow, from: nil).x)
-        dragging = false
-        boostDragAnchorX = nil
-        boostExitReleaseX = nil
-        needsLayout = true
-        updateStatusVisibility(animated: true)
-        playBoostInvitation() // Sweep after a prompted drag is released.
-        if volumePercent <= 100, isVisuallyExpanded { scheduleCollapse(delay: 0.18) }
-    }
-
-    // Clear gesture-local exit state when mouseUp may not arrive.
-    func cancelInteraction() {
-        guard dragging else { return }
+        applyPointerY(convert(event.locationInWindow, from: nil).y)
         dragging = false
         boostIntentSentForDrag = false
-        boostDragAnchorX = nil
-        boostExitReleaseX = nil
         needsLayout = true
-        cancelStatusTween()
-        updateStatusVisibility(animated: true)
-        if volumePercent <= 100, isVisuallyExpanded { scheduleCollapse(delay: 0.18) }
+        onDragFinished?()
     }
 
-    override func accessibilityPerformIncrement() -> Bool {
-        if !boostUnlocked, volumePercent >= 100 {
-            let wasPrompted = boostPrompted
-            sendBoostIntentIfNeeded()
-            if !wasPrompted, boostPrompted {
-                NSAccessibility.post(
-                    element: NSApplication.shared,
-                    notification: .announcementRequested,
-                    userInfo: [
-                        .announcement: L("chrome.volume.boost.prompt"),
-                        .priority: NSAccessibilityPriorityLevel.high.rawValue
-                    ])
-            }
-            return true
+    override func scrollWheel(with event: NSEvent) {
+        guard isEnabled else { return }
+        let delta = event.hasPreciseScrollingDeltas ? Double(event.scrollingDeltaY) * 0.4 : Double(event.scrollingDeltaY) * 5.0
+        guard abs(delta) > 0.01 else { return }
+        let step = event.isDirectionInvertedFromDevice ? -delta : delta
+        if !boostUnlocked && volumePercent >= 100 && step > 0 {
+            setBoostPrompted(true)
+            onBoostIntent?()
+            return
         }
-        setValue(volumePercent + 5, notify: true, directManipulation: true)
-        return true
-    }
-
-    override func accessibilityPerformDecrement() -> Bool {
-        setValue(volumePercent - 5, notify: true, directManipulation: true)
-        return true
+        setValueAndNotify(volumePercent + step)
     }
 }
 
@@ -2765,7 +2323,9 @@ final class SPChromeView: NSView, PlayerChromePresenting {
     var onVolume: ((Double) -> Void)?       // 0...500; locked boost clamps at 100.
     var onVolumeBoostIntent: (() -> Void)?  // Intent to cross the locked boundary.
     var onMute: (() -> Void)?
-    var onFullscreen: (() -> Void)?
+    var onPreviousMedia: (() -> Void)?
+    var onNextMedia: (() -> Void)?
+    var onToggleDrawer: (() -> Void)?
     var onRateSelected: ((Double) -> Void)?
     var onMotionSmoothingToggle: (() -> Void)?
     var onXDRToggle: (() -> Void)?
@@ -2774,6 +2334,8 @@ final class SPChromeView: NSView, PlayerChromePresenting {
     static let rateOptions: [Double] = [0.25, 0.5, 1, 1.25, 1.5, 2, 3, 4, 5]
 
     private let scrim = CAGradientLayer()
+    private let prevBtn = SPIconButton(
+        symbol: "backward.end.fill", pointSize: SPM.symAux - 1, size: SPM.btnAux)
     private let playBtn = SPPlayPauseButton(size: SPM.btnMain)
     private let backBtn = SPSpinIconButton(
         symbol: "gobackward.5", accessibilityLabel: L("menu.play.backward5"),
@@ -2781,10 +2343,20 @@ final class SPChromeView: NSView, PlayerChromePresenting {
     private let fwdBtn = SPSpinIconButton(
         symbol: "goforward.5", accessibilityLabel: L("menu.play.forward5"),
         pointSize: SPM.symAux, size: SPM.btnAux)
+    private let nextBtn = SPIconButton(
+        symbol: "forward.end.fill", pointSize: SPM.symAux - 1, size: SPM.btnAux)
     private let muteBtn = SPIconButton(symbol: "speaker.wave.2.fill", pointSize: SPM.symAux, size: SPM.btnAux)
-    private let fsBtn = SPIconButton(symbol: "arrow.up.left.and.arrow.down.right", pointSize: SPM.symAux, size: SPM.btnAux)
-    private let volSlider = SPVolumeControl(frame: .zero)
+    private let drawerBtn = SPIconButton(symbol: "sidebar.right", pointSize: SPM.symAux, size: SPM.btnAux)
+    private let volumePopover = SPVerticalVolumePopover(frame: .zero)
     private let rateChip = SPChipButton(width: 48)
+    private var muteHovered = false
+    private var volumePopoverHovered = false
+    private var volumePopoverHideWorkItem: DispatchWorkItem?
+    private var drawerOpen = false
+
+    var isVolumePopoverActive: Bool {
+        !volumePopover.isHidden && volumePopover.isInteracting
+    }
 
     private let hdrLabel: NSTextField = {
         let l = NSTextField(labelWithString: "")
@@ -2892,18 +2464,39 @@ final class SPChromeView: NSView, PlayerChromePresenting {
                              "opacity": NSNull(), "transform": NSNull(), "lineWidth": NSNull()]
         layer?.insertSublayer(turboRing, above: scrim)
 
+        prevBtn.target = self; prevBtn.action = #selector(prevTapped)
         playBtn.target = self; playBtn.action = #selector(playTapped)
         backBtn.target = self; backBtn.action = #selector(backTapped)
         fwdBtn.target = self; fwdBtn.action = #selector(fwdTapped)
+        nextBtn.target = self; nextBtn.action = #selector(nextTapped)
         muteBtn.target = self; muteBtn.action = #selector(muteTapped)
-        fsBtn.target = self; fsBtn.action = #selector(fsTapped)
+        drawerBtn.target = self; drawerBtn.action = #selector(drawerTapped)
 
-        volSlider.target = self
-        volSlider.action = #selector(volChanged)
-        volSlider.onBoostIntent = { [weak self] in self?.onVolumeBoostIntent?() }
-        volSlider.onExpansionChanged = { [weak self] _, animated in
-            self?.layoutRightControls(animateVolume: animated)
+        let isZH = AppLanguage.effectiveLanguage(for: AppLanguage.current)?.hasPrefix("zh") == true
+        prevBtn.toolTip = isZH ? "上一个视频" : "Previous Video"
+        nextBtn.toolTip = isZH ? "下一个视频" : "Next Video"
+        drawerBtn.toolTip = isZH ? "播放列表" : "Playlist Drawer"
+
+        volumePopover.target = self
+        volumePopover.action = #selector(volChanged)
+        volumePopover.onBoostIntent = { [weak self] in self?.onVolumeBoostIntent?() }
+        volumePopover.onHoverChanged = { [weak self] inside in
+            guard let self else { return }
+            self.volumePopoverHovered = inside
+            if inside {
+                self.volumePopoverHideWorkItem?.cancel()
+                self.volumePopoverHideWorkItem = nil
+            } else {
+                self.scheduleVolumePopoverHide(delay: 0.24)
+            }
         }
+        volumePopover.onDragFinished = { [weak self] in
+            guard let self else { return }
+            if !self.muteHovered && !self.volumePopoverHovered {
+                self.scheduleVolumePopoverHide(delay: 0.32)
+            }
+        }
+        volumePopover.isHidden = true
 
         rateChip.setText("1×")
         rateChip.toolTip = L("chrome.rate.tooltip")
@@ -2965,9 +2558,9 @@ final class SPChromeView: NSView, PlayerChromePresenting {
         }
 
         // Omitted feature chips never enter the view or layout hierarchy.
-        var installedViews: [NSView] = [track, playBtn, backBtn, fwdBtn]
+        var installedViews: [NSView] = [track, prevBtn, playBtn, backBtn, fwdBtn, nextBtn]
         if SPFeatures.enhancements { installedViews += [motionChip] }
-        installedViews += [xdrChip, hdrLabel, rateChip, muteBtn, volSlider, fsBtn,
+        installedViews += [xdrChip, hdrLabel, rateChip, muteBtn, drawerBtn, volumePopover,
                            curLabel, remLabel, bubble, previewCard]
         for v in installedViews { addSubview(v) }
 
@@ -3000,11 +2593,23 @@ final class SPChromeView: NSView, PlayerChromePresenting {
             guard let self else { return }
             if inside { self.glowMove(to: b) } else { self.glowExit(from: b) }
         }
+        prevBtn.onHoverChanged = handler
         playBtn.onHoverChanged = handler
         backBtn.onHoverChanged = handler
         fwdBtn.onHoverChanged = handler
-        muteBtn.onHoverChanged = handler
-        fsBtn.onHoverChanged = handler
+        nextBtn.onHoverChanged = handler
+        muteBtn.onHoverChanged = { [weak self] b, inside in
+            guard let self else { return }
+            self.muteHovered = inside
+            if inside {
+                self.glowMove(to: b)
+                self.showVolumePopover()
+            } else {
+                self.glowExit(from: b)
+                self.scheduleVolumePopoverHide(delay: 0.24)
+            }
+        }
+        drawerBtn.onHoverChanged = handler
     }
 
     private func glowSet(_ g: CALayer, frame: CGRect) {
@@ -3051,9 +2656,9 @@ final class SPChromeView: NSView, PlayerChromePresenting {
         // Treat an enter within 0.25 seconds of exit as a handoff.
         let prev = glowButton ?? ((now - lastGlowExit < 0.25) ? lastGlowButton : nil)
         glowButton = b
-        let trio: [NSButton] = [playBtn, backBtn, fwdBtn]
+        let cluster: [NSButton] = [prevBtn, backBtn, playBtn, fwdBtn, nextBtn]
         if let prev, prev !== b, let g = activeGlow,
-           trio.contains(where: { $0 === prev }), trio.contains(where: { $0 === b }) {
+           cluster.contains(where: { $0 === prev }), cluster.contains(where: { $0 === b }) {
             glowSlide(g, to: target, duration: 0.17)
             return
         }
@@ -3228,8 +2833,9 @@ final class SPChromeView: NSView, PlayerChromePresenting {
     }
 
     func layoutChrome(in parentBounds: NSRect) {
-        frame = NSRect(x: 0, y: 0, width: parentBounds.width, height: SPM.scrimH)
-        noAnim { scrim.frame = bounds }
+        let chromeH = min(parentBounds.height, max(SPM.scrimH, 240))
+        frame = NSRect(x: 0, y: 0, width: parentBounds.width, height: chromeH)
+        noAnim { scrim.frame = CGRect(x: 0, y: 0, width: bounds.width, height: SPM.scrimH) }
 
         endHover(animated: false)
         glowReset()
@@ -3238,15 +2844,26 @@ final class SPChromeView: NSView, PlayerChromePresenting {
         let colX = (bounds.width - colW) / 2
 
         let byC = SPM.bot + SPM.btnRow / 2
-        var x = colX
+        layoutRightControls()
+
+        let rightEdgeLimit = rateChip.frame.minX - 16
+        let centerW = SPM.btnMain + SPM.btnAux * 4 + SPM.gapIn * 4
+        let idealCenterX = round(colX + (colW - centerW) / 2)
+        let centerX = max(colX, min(idealCenterX, rightEdgeLimit - centerW))
+
+        var x = centerX
+        prevBtn.frame = NSRect(x: x, y: byC - SPM.btnAux / 2, width: SPM.btnAux, height: SPM.btnAux)
+        x = prevBtn.frame.maxX + SPM.gapIn
+        backBtn.frame = NSRect(x: x, y: byC - SPM.btnAux / 2, width: SPM.btnAux, height: SPM.btnAux)
+        x = backBtn.frame.maxX + SPM.gapIn
         playBtn.frame = NSRect(x: x, y: byC - SPM.btnMain / 2, width: SPM.btnMain, height: SPM.btnMain)
         turboRing.position = CGPoint(x: playBtn.frame.midX, y: playBtn.frame.midY)
         x = playBtn.frame.maxX + SPM.gapIn
-        backBtn.frame = NSRect(x: x, y: byC - SPM.btnAux / 2, width: SPM.btnAux, height: SPM.btnAux)
-        x = backBtn.frame.maxX + SPM.gapIn
         fwdBtn.frame = NSRect(x: x, y: byC - SPM.btnAux / 2, width: SPM.btnAux, height: SPM.btnAux)
+        x = fwdBtn.frame.maxX + SPM.gapIn
+        nextBtn.frame = NSRect(x: x, y: byC - SPM.btnAux / 2, width: SPM.btnAux, height: SPM.btnAux)
 
-        layoutRightControls()
+        layoutLeftControls(colX: colX, centerLeftLimit: centerX - 16, byC: byC)
 
         let ty = SPM.bot + SPM.btnRow + SPM.gapRT
         curLabel.frame = NSRect(x: colX, y: ty + 2, width: SPM.timeW, height: 18)
@@ -3286,81 +2903,105 @@ final class SPChromeView: NSView, PlayerChromePresenting {
         regularRateWidth = max(48, ceil(widestRate.size().width) + 16)
     }
 
-    // Reserve the complete fixed row even when no HDR/SDR badge is present.
-    // Only window width and the build's feature set determine compactness;
-    // switching media, toggling an enhancement or updating FPS cannot hide it.
-    private func regularControlsWidth() -> CGFloat {
-        let playbackWidth = SPM.btnMain + 2 * SPM.btnAux + 2 * SPM.gapIn
-        let transportWidth = 2 * SPM.btnAux + 2 * SPM.gapBtw
-            + volSlider.regularVisualWidth + SPM.gapIn + regularRateWidth
-        var featureWidth = SPM.gapIn + regularXDRWidth + SPM.gapBtw + hdrLabelSize.width
-        if SPFeatures.enhancements {
-            featureWidth += SPM.flexibleChipMinW + SPM.gapIn
+    private func layoutLeftControls(colX: CGFloat, centerLeftLimit: CGFloat, byC: CGFloat) {
+        let available = centerLeftLimit - colX
+        var required = regularXDRWidth
+        if latestHDRDescription != nil {
+            required += hdrLabelSize.width + SPM.gapIn
         }
-        return playbackWidth + SPM.gapBtw + transportWidth + featureWidth
+        if SPFeatures.enhancements {
+            required += SPM.gapIn + SPM.flexibleChipMinW
+        }
+
+        let compact = available < required
+        motionCompact = compact
+        hdrLabel.isHidden = compact || latestHDRDescription == nil
+        xdrChip.isHidden = compact
+        if SPFeatures.enhancements {
+            motionChip.isHidden = compact
+        }
+        guard !compact else { return }
+
+        var lx = colX
+        if latestHDRDescription != nil {
+            hdrLabel.frame = NSRect(
+                x: lx,
+                y: byC - hdrLabelSize.height / 2,
+                width: hdrLabelSize.width,
+                height: hdrLabelSize.height
+            ).integral
+            lx = hdrLabel.frame.maxX + SPM.gapIn
+        }
+        xdrChip.frame = NSRect(x: lx, y: byC - 10, width: regularXDRWidth, height: 20)
+        lx = xdrChip.frame.maxX + SPM.gapIn
+
+        if SPFeatures.enhancements {
+            let maxBudget = min(SPM.flexibleChipMaxW, max(SPM.flexibleChipMinW, centerLeftLimit - lx))
+            let motionWidth = motionChip.layoutWidth(min: SPM.flexibleChipMinW, max: maxBudget)
+            motionChip.frame = NSRect(x: lx, y: byC - 10, width: motionWidth, height: 20)
+            motionChip.fitAttributedTitleToWidth()
+        }
     }
 
     private func layoutRightControls(animateVolume: Bool = false) {
         let colW = min(SPM.maxW, bounds.width - SPM.side * 2)
         let colX = (bounds.width - colW) / 2
         let byC = SPM.bot + SPM.btnRow / 2
-        let compactControls = colW < regularControlsWidth()
-        motionCompact = compactControls
-        // Reserve both tracks even in compact layouts to keep geometry stable.
-        volSlider.setCompact(compactControls)
-        volSlider.isHidden = false
-        if SPFeatures.enhancements {
-            motionChip.isHidden = compactControls
+
+        if bounds.width > 0 {
+            let rightEdgeLimit = colX + colW - (regularRateWidth + 12 + SPM.btnAux + 10 + SPM.btnAux) - 16
+            let centerW = SPM.btnMain + SPM.btnAux * 4 + SPM.gapIn * 4
+            let idealCenterX = round(colX + (colW - centerW) / 2)
+            let centerX = max(colX, min(idealCenterX, rightEdgeLimit - centerW))
+            layoutLeftControls(colX: colX, centerLeftLimit: centerX - 16, byC: byC)
         }
-        xdrChip.isHidden = compactControls
-        hdrLabel.isHidden = compactControls || latestHDRDescription == nil
+
         var rx = colX + colW
-        fsBtn.frame = NSRect(x: rx - SPM.btnAux, y: byC - SPM.btnAux / 2, width: SPM.btnAux, height: SPM.btnAux)
-        rx = fsBtn.frame.minX - SPM.gapBtw
-        let volumeX = rx - volSlider.preferredVisualWidth
-        let volumeFrame = NSRect(x: volumeX,
-                                 y: byC - volSlider.trackCenterOffset,
-                                 width: volSlider.preferredVisualWidth,
-                                 height: volSlider.preferredVisualHeight)
-        applyVolumeFrame(volumeFrame, animated: animateVolume)
-        rx = volumeX - SPM.gapIn
+        drawerBtn.frame = NSRect(x: rx - SPM.btnAux, y: byC - SPM.btnAux / 2, width: SPM.btnAux, height: SPM.btnAux)
+        rx = drawerBtn.frame.minX - 10
         muteBtn.frame = NSRect(x: rx - SPM.btnAux, y: byC - SPM.btnAux / 2, width: SPM.btnAux, height: SPM.btnAux)
-        rx = muteBtn.frame.minX - SPM.gapBtw
+        rx = muteBtn.frame.minX - 12
         rateChip.frame = NSRect(x: rx - regularRateWidth, y: byC - 10, width: regularRateWidth, height: 20)
-        rx = rateChip.frame.minX - SPM.gapIn
-        if !compactControls {
-            if SPFeatures.enhancements {
-                let motionBudget = min(SPM.flexibleChipMaxW,
-                                       SPM.flexibleChipMinW + colW - regularControlsWidth())
-                // Remaining space is a cap, not a request to stretch the chip.
-                let motionWidth = motionChip.layoutWidth(min: SPM.flexibleChipMinW, max: motionBudget)
-                motionChip.frame = NSRect(x: rx - motionWidth, y: byC - 10,
-                                          width: motionWidth, height: 20)
-                motionChip.fitAttributedTitleToWidth()
-                rx = motionChip.frame.minX - SPM.gapIn
-            }
-            // Brightness+ sits beside the flexible chip; the badge has a
-            // larger group gap and keeps the same frame for HDR and SDR.
-            xdrChip.frame = NSRect(x: rx - regularXDRWidth, y: byC - 10, width: regularXDRWidth, height: 20)
-            rx = xdrChip.frame.minX - SPM.gapBtw
-            hdrLabel.frame = NSRect(x: rx - hdrLabelSize.width, y: byC - hdrLabelSize.height / 2,
-                                    width: hdrLabelSize.width, height: hdrLabelSize.height).integral
+
+        let popSize = SPVerticalVolumePopover.preferredSize
+        let popX = max(colX, min(colX + colW - popSize.width, round(muteBtn.frame.midX - popSize.width / 2)))
+        let popY = muteBtn.frame.maxY + 8
+        volumePopover.frame = NSRect(x: popX, y: popY, width: popSize.width, height: popSize.height)
+    }
+
+    func setDrawerOpen(_ open: Bool) {
+        drawerOpen = open
+        drawerBtn.contentTintColor = open ? SPT.turboAccentColor : SPT.fgIcon
+        noAnim {
+            drawerBtn.layer?.backgroundColor = open ? SPT.fillHover.cgColor : nil
         }
     }
 
-    private func applyVolumeFrame(_ target: NSRect, animated: Bool) {
-        guard !NSEqualRects(volSlider.frame, target) else { return }
-        let shouldAnimate = animated && volSlider.superview != nil && volSlider.frame.width > 0 &&
-            !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        guard shouldAnimate else {
-            volSlider.frame = target
-            return
+    private func showVolumePopover() {
+        volumePopoverHideWorkItem?.cancel()
+        volumePopoverHideWorkItem = nil
+        layoutRightControls()
+        volumePopover.isHidden = false
+    }
+
+    private func scheduleVolumePopoverHide(delay: TimeInterval) {
+        volumePopoverHideWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            guard !self.muteHovered, !self.volumePopoverHovered, !self.volumePopover.isInteracting else { return }
+            self.volumePopover.isHidden = true
         }
-        NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = 0.20
-            ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.2, 0.9, 0.25, 1)
-            volSlider.animator().frame = target
-        }
+        volumePopoverHideWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private func hideVolumePopoverImmediately() {
+        volumePopoverHideWorkItem?.cancel()
+        volumePopoverHideWorkItem = nil
+        muteHovered = false
+        volumePopoverHovered = false
+        volumePopover.cancelInteraction()
+        volumePopover.isHidden = true
     }
 
     func render(_ presentation: ChromePresentation) {
@@ -3407,6 +3048,7 @@ final class SPChromeView: NSView, PlayerChromePresenting {
     }
 
     func hide() {
+        hideVolumePopoverImmediately()
         NSAnimationContext.runAnimationGroup({ ctx in
             ctx.duration = 0.22
             animator().alphaValue = 0
@@ -3743,14 +3385,14 @@ final class SPChromeView: NSView, PlayerChromePresenting {
 
     func cancelTransientInteraction() {
         track.cancelInteraction()
-        volSlider.cancelInteraction()
+        hideVolumePopoverImmediately()
         endHover(animated: false)
     }
 
     /// Play the boost invitation after keyboard release when eligible.
     func playVolumeBoostInvitation() {
         guard !isHidden else { return }
-        volSlider.playBoostInvitation()
+        volumePopover.playBoostInvitation()
     }
 
     private func renderLatestPresentation() {
@@ -3786,7 +3428,7 @@ final class SPChromeView: NSView, PlayerChromePresenting {
     private func setTurboLocked(_ locked: Bool) {
         guard locked != turboLocked else { return }
         turboLocked = locked
-        for b in [backBtn, fwdBtn, rateChip] as [NSButton] {
+        for b in [prevBtn, backBtn, fwdBtn, nextBtn, rateChip] as [NSButton] {
             b.isEnabled = !locked
             b.alphaValue = locked ? 0.4 : 1
         }
@@ -3817,19 +3459,20 @@ final class SPChromeView: NSView, PlayerChromePresenting {
     private func renderLatestVolumeBoost() {
         switch latestVolumeBoost {
         case .normal:
-            volSlider.setBoostPrompted(false)
-            volSlider.setBoostUnlocked(false)
+            volumePopover.setBoostPrompted(false)
+            volumePopover.setBoostUnlocked(false)
         case .prompted:
-            volSlider.setBoostUnlocked(false)
-            volSlider.setBoostPrompted(true)
+            volumePopover.setBoostUnlocked(false)
+            volumePopover.setBoostPrompted(true)
         case .unlocked:
-            volSlider.setBoostUnlocked(true)
-            volSlider.setBoostPrompted(false)
+            volumePopover.setBoostUnlocked(true)
+            volumePopover.setBoostPrompted(false)
         }
     }
 
     private func renderLatestVolume(animated: Bool) {
-        volSlider.setValue(latestVolumePct, animated: animated)
+        volumePopover.setMuted(latestMuted)
+        volumePopover.setValue(latestVolumePct, animated: animated)
         muteBtn.setSymbol(latestMuted || latestVolumePct == 0
                               ? "speaker.slash.fill" : "speaker.wave.2.fill",
                           pointSize: SPM.symAux)
@@ -3837,6 +3480,7 @@ final class SPChromeView: NSView, PlayerChromePresenting {
 
     private static func fmt(_ t: Double) -> String { SPTimeText.clock(t) }
 
+    @objc private func prevTapped() { onPreviousMedia?() }
     @objc private func playTapped() { onPlayPause?() }
     // Spin in the direction indicated by the symbol.
     @objc private func backTapped() {
@@ -3847,9 +3491,10 @@ final class SPChromeView: NSView, PlayerChromePresenting {
         fwdBtn.spin(clockwise: true)
         onSeekRelative?(+5)
     }
+    @objc private func nextTapped() { onNextMedia?() }
     @objc private func muteTapped() { onMute?() }
-    @objc private func fsTapped() { onFullscreen?() }
+    @objc private func drawerTapped() { onToggleDrawer?() }
     @objc private func motionSmoothingTapped() { onMotionSmoothingToggle?() }
     @objc private func xdrTapped() { onXDRToggle?() }
-    @objc private func volChanged() { onVolume?(volSlider.volumePercent) }
+    @objc private func volChanged() { onVolume?(volumePopover.volumePercent) }
 }

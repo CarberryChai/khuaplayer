@@ -54,6 +54,11 @@ final class MenuRouter: NSObject, NSMenuDelegate {
             for item in menu.items where !item.isSeparatorItem {
                 item.state = item.tag == cur ? .on : .off
             }
+        case "sp.playbackMode":
+            let currentMode = SPPlaybackModeSettings.mode.rawValue
+            for item in menu.items where !item.isSeparatorItem {
+                item.state = item.tag == currentMode ? .on : .off
+            }
         case "sp.language":
             let current = AppLanguage.current
             for item in menu.items where !item.isSeparatorItem {
