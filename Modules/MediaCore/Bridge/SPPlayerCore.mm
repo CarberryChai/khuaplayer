@@ -3943,8 +3943,7 @@ static BOOL spThumbsEnabled(void) {
     const int resolved = [SPFrameBudgetGenerator availabilityIfResolved];
     if (resolved >= 0) return resolved != 0;
     [SPFrameBudgetGenerator resolveAvailabilityAsync];
-    if (@available(macOS 15.4, *)) return YES;
-    return NO;
+    return YES;
 #endif
 }
 

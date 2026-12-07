@@ -42,7 +42,7 @@ static void SPFRCCopyStaticAttachments(CVPixelBufferRef source, CVPixelBufferRef
 }
 
 struct SPFRCSlot {
-    id processor = nil;
+    VTFrameProcessor *processor = nil;
     BOOL busy = NO;
     BOOL retiring = NO;
     CVPixelBufferRef rgbaA = nullptr;
@@ -80,10 +80,7 @@ static std::atomic<int> gFRCAvailability{-1};
     if (v >= 0) return v != 0;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        BOOL available = NO;
-        if (@available(macOS 15.4, *)) {
-            available = VTFrameRateConversionConfiguration.isSupported;
-        }
+        const BOOL available = VTFrameRateConversionConfiguration.isSupported;
         gFRCAvailability.store(available ? 1 : 0, std::memory_order_release);
     });
     return gFRCAvailability.load(std::memory_order_acquire) != 0;
@@ -206,42 +203,36 @@ static void SPFRCReleaseSlotBuffers(SPFRCSlot &s) {
 }
 
 - (BOOL)openSlot:(SPFRCSlot &)slot error:(NSError **)error {
-    if (@available(macOS 15.4, *)) {
-        VTFrameRateConversionConfiguration *cfg = [[VTFrameRateConversionConfiguration alloc]
-            initWithFrameWidth:_metal.width frameHeight:_metal.height usePrecomputedFlow:NO
-            qualityPrioritization:VTFrameRateConversionConfigurationQualityPrioritizationNormal
-            revision:VTFrameRateConversionConfigurationRevision1];
-        if (!cfg) {
-            if (error) *error = SPFRCError(3, @"FRC configuration rejected");
-            return NO;
-        }
-        VTFrameProcessor *proc = [[VTFrameProcessor alloc] init];
-        NSError *e = nil;
-        if (![proc startSessionWithConfiguration:cfg error:&e]) {
-            if (error) *error = e ?: SPFRCError(4, @"FRC session");
-            return NO;
-        }
-        slot.processor = proc;
-        slot.rgbaA = SPFRCCreateRGBA(_metal.width, _metal.height);
-        slot.rgbaB = SPFRCCreateRGBA(_metal.width, _metal.height);
-        slot.rgbaOut = SPFRCCreateRGBA(_metal.width, _metal.height);
-        if (!slot.rgbaA || !slot.rgbaB || !slot.rgbaOut) {
-            SPFRCReleaseSlotBuffers(slot);
-            [proc endSession];
-            slot.processor = nil;
-            if (error) *error = SPFRCError(5, @"RGBA buffers");
-            return NO;
-        }
-        return YES;
+    VTFrameRateConversionConfiguration *cfg = [[VTFrameRateConversionConfiguration alloc]
+        initWithFrameWidth:_metal.width frameHeight:_metal.height usePrecomputedFlow:NO
+        qualityPrioritization:VTFrameRateConversionConfigurationQualityPrioritizationNormal
+        revision:VTFrameRateConversionConfigurationRevision1];
+    if (!cfg) {
+        if (error) *error = SPFRCError(3, @"FRC configuration rejected");
+        return NO;
     }
-    if (error) *error = SPFRCError(1, @"VTFrameRateConversion unavailable");
-    return NO;
+    VTFrameProcessor *proc = [[VTFrameProcessor alloc] init];
+    NSError *e = nil;
+    if (![proc startSessionWithConfiguration:cfg error:&e]) {
+        if (error) *error = e ?: SPFRCError(4, @"FRC session");
+        return NO;
+    }
+    slot.processor = proc;
+    slot.rgbaA = SPFRCCreateRGBA(_metal.width, _metal.height);
+    slot.rgbaB = SPFRCCreateRGBA(_metal.width, _metal.height);
+    slot.rgbaOut = SPFRCCreateRGBA(_metal.width, _metal.height);
+    if (!slot.rgbaA || !slot.rgbaB || !slot.rgbaOut) {
+        SPFRCReleaseSlotBuffers(slot);
+        [proc endSession];
+        slot.processor = nil;
+        if (error) *error = SPFRCError(5, @"RGBA buffers");
+        return NO;
+    }
+    return YES;
 }
 
 - (void)closeSlot:(SPFRCSlot &)slot {
-    if (@available(macOS 15.4, *)) {
-        if (slot.processor) [(VTFrameProcessor *)slot.processor endSession];
-    }
+    if (slot.processor) [slot.processor endSession];
     slot.processor = nil;
     SPFRCReleaseSlotBuffers(slot);
 }
@@ -396,47 +387,43 @@ static void SPFRCReleaseSlotBuffers(SPFRCSlot &s) {
 - (void)processToken:(uint64_t)token {
     SPFRCSlot slot;
     if (![self lookupToken:token slot:&slot]) return;
-    if (@available(macOS 15.4, *)) {
-        VTFrameProcessorFrame *fa = [[VTFrameProcessorFrame alloc] initWithBuffer:slot.rgbaA
-                                                            presentationTimeStamp:CMTimeMake(0, 48000)];
-        VTFrameProcessorFrame *fb = [[VTFrameProcessorFrame alloc] initWithBuffer:slot.rgbaB
-                                                            presentationTimeStamp:CMTimeMake(2002, 48000)];
-        VTFrameProcessorFrame *fo = [[VTFrameProcessorFrame alloc] initWithBuffer:slot.rgbaOut
-                                                            presentationTimeStamp:CMTimeMake(1001, 48000)];
-        VTFrameRateConversionParameters *params = fa && fb && fo ? [[VTFrameRateConversionParameters alloc]
-            initWithSourceFrame:fa nextFrame:fb opticalFlow:nil interpolationPhase:@[@0.5f]
-            submissionMode:VTFrameRateConversionParametersSubmissionModeRandom
-            destinationFrames:@[fo]] : nil;
-        if (!params) {
-            [self completeToken:token output:nullptr error:SPFRCError(8, @"FRC parameters")];
-            return;
-        }
-        {
-            std::lock_guard<std::mutex> lock(_mtx);
-            for (auto &s : _slots) if (s.busy && s.token == token) { s.frcStartUs = spNowUs(); break; }
-        }
-        SPFRCEngine *s = self;
-        [(VTFrameProcessor *)slot.processor processWithParameters:params
-                                               completionHandler:^(id<VTFrameProcessorParameters> p, NSError *err) {
-            (void)p;
-            const int64_t doneUs = spNowUs();
-            dispatch_async(s->_q, ^{
-                {
-                    std::lock_guard<std::mutex> lock(s->_mtx);
-                    for (auto &sl : s->_slots) {
-                        if (!sl.busy || sl.token != token || sl.frcStartUs == 0) continue;
-                        const double core = (doneUs - sl.frcStartUs) / 1e6;
-                        s->_frcCoreEwma = s->_frcCoreEwma <= 0.0 ? core : 0.75 * s->_frcCoreEwma + 0.25 * core;
-                        break;
-                    }
-                }
-                if (err) [s completeToken:token output:nullptr error:err];
-                else [s convertBackToken:token];
-            });
-        }];
+    VTFrameProcessorFrame *fa = [[VTFrameProcessorFrame alloc] initWithBuffer:slot.rgbaA
+                                                        presentationTimeStamp:CMTimeMake(0, 48000)];
+    VTFrameProcessorFrame *fb = [[VTFrameProcessorFrame alloc] initWithBuffer:slot.rgbaB
+                                                        presentationTimeStamp:CMTimeMake(2002, 48000)];
+    VTFrameProcessorFrame *fo = [[VTFrameProcessorFrame alloc] initWithBuffer:slot.rgbaOut
+                                                        presentationTimeStamp:CMTimeMake(1001, 48000)];
+    VTFrameRateConversionParameters *params = fa && fb && fo ? [[VTFrameRateConversionParameters alloc]
+        initWithSourceFrame:fa nextFrame:fb opticalFlow:nil interpolationPhase:@[@0.5f]
+        submissionMode:VTFrameRateConversionParametersSubmissionModeRandom
+        destinationFrames:@[fo]] : nil;
+    if (!params) {
+        [self completeToken:token output:nullptr error:SPFRCError(8, @"FRC parameters")];
         return;
     }
-    [self completeToken:token output:nullptr error:SPFRCError(1, @"unavailable")];
+    {
+        std::lock_guard<std::mutex> lock(_mtx);
+        for (auto &s : _slots) if (s.busy && s.token == token) { s.frcStartUs = spNowUs(); break; }
+    }
+    SPFRCEngine *s = self;
+    [slot.processor processWithParameters:params
+                        completionHandler:^(id<VTFrameProcessorParameters> p, NSError *err) {
+        (void)p;
+        const int64_t doneUs = spNowUs();
+        dispatch_async(s->_q, ^{
+            {
+                std::lock_guard<std::mutex> lock(s->_mtx);
+                for (auto &sl : s->_slots) {
+                    if (!sl.busy || sl.token != token || sl.frcStartUs == 0) continue;
+                    const double core = (doneUs - sl.frcStartUs) / 1e6;
+                    s->_frcCoreEwma = s->_frcCoreEwma <= 0.0 ? core : 0.75 * s->_frcCoreEwma + 0.25 * core;
+                    break;
+                }
+            }
+            if (err) [s completeToken:token output:nullptr error:err];
+            else [s convertBackToken:token];
+        });
+    }];
 }
 
 - (void)convertBackToken:(uint64_t)token {

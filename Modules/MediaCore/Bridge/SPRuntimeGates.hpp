@@ -1,8 +1,8 @@
 // Shared runtime gates and monotonic clock for the media core.
 // Debug logging is cached and remains available in store builds. Behavior-
 // changing automation is compiled out of that lane, including each hook body.
-// The clock returns CLOCK_UPTIME_RAW microseconds. The full feature tier starts
-// at macOS 26; individual system APIs still require their own availability checks.
+// The clock returns CLOCK_UPTIME_RAW microseconds. The full feature tier is
+// active by default and can be overridden in automation builds via SP_TIER=compat.
 #pragma once
 
 #include <cstdint>
@@ -36,8 +36,7 @@ static inline bool spFullTier() {
             if (t && strcmp(t, "compat") == 0) return false;
         }
 #endif
-        if (__builtin_available(macOS 26.0, *)) return true;
-        return false;
+        return true;
     }();
     return full;
 }

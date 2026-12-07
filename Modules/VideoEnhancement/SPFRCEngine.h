@@ -15,7 +15,7 @@ typedef void (^SPFRCEngineCompletion)(uint64_t token, CVPixelBufferRef _Nullable
 
 @interface SPFRCEngine : NSObject
 
-/// Requires macOS 15.4 or later and local frame-rate conversion support.
+/// Requires local frame-rate conversion support.
 @property (class, nonatomic, readonly, getter=isAvailable) BOOL available;
 /// Returns 0/1 if resolved, or -1 without resolving or blocking.
 + (int)availabilityIfResolved;

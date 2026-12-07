@@ -217,14 +217,10 @@ inline SPMotionPairCompatibility spMotionPairCompatibility(
             return SPMotionPairCompatibility::StaticImageDescriptionMismatch;
         }
     }
-#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 140200
-    if (__builtin_available(macOS 14.2, *)) {
-        if (!spMotionAttachmentValuesEqual(
-                frameA, frameB, kCVImageBufferLogTransferFunctionKey)) {
-            return SPMotionPairCompatibility::StaticImageDescriptionMismatch;
-        }
+    if (!spMotionAttachmentValuesEqual(
+            frameA, frameB, kCVImageBufferLogTransferFunctionKey)) {
+        return SPMotionPairCompatibility::StaticImageDescriptionMismatch;
     }
-#endif
     return SPMotionPairCompatibility::Compatible;
 }
 

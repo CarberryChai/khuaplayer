@@ -1794,9 +1794,7 @@ static void decoderOutputCallback(void *refCon, void *sourceFrameRefCon, OSStatu
     if (!formatDesc_) return -2;
     [self applyColorExtensionsWithParameters:par];
 
-    if (__builtin_available(macOS 11.0, iOS 26.2, *)) {
-        VTRegisterSupplementalVideoDecoderIfAvailable(codecType);
-    }
+    VTRegisterSupplementalVideoDecoderIfAvailable(codecType);
     NSDictionary *decoderSpec = @{
         (__bridge NSString *)kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder : @NO,
     };
