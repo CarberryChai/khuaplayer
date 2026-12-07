@@ -9,9 +9,6 @@ and keep watching the playable parts of damaged or unfinished files.
 
 Designed from the ground up for fast, responsive, and efficient playback.
 
-[**Download for macOS**](https://khua.app/download) ·
-[Website](https://khua.app) ·
-[Release history](https://khua.app/releases) ·
 [Build from source](#build-from-source)
 
 Apple silicon · macOS 14 or later · Open source
@@ -53,16 +50,16 @@ for feature availability.
 - **A familiar Mac experience:** playback resume, frame stepping, screenshots,
   multiple playback windows, and an interface available in 17 languages.
 - **Private by design:** no account, ads, or playback analytics. Your media and
-  playback history stay on your Mac. See the [privacy policy](PRIVACY.md).
+  playback history stay on your Mac. 
 
 ## Requirements
 
-| Feature | Requirements |
-|---|---|
-| Basic playback and Quick Look | Apple silicon Mac running macOS 14 or later |
-| Motion+ frame interpolation | macOS 26 and a Mac supporting system frame-rate conversion |
+| Feature                             | Requirements                                                                                      |
+| ----------------------------------- | ------------------------------------------------------------------------------------------------- |
+| Basic playback and Quick Look       | Apple silicon Mac running macOS 14 or later                                                       |
+| Motion+ frame interpolation         | macOS 26 and a Mac supporting system frame-rate conversion                                        |
 | Subtitle generation and translation | macOS 26; language availability depends on macOS, which may download language models on first use |
-| Brightness+ | A compatible display with available extended brightness headroom |
+| Brightness+                         | A compatible display with available extended brightness headroom                                  |
 
 Intel Macs are not supported. Only the Mac app currently has a public binary download; the iOS and iPadOS app builds from source under [`Apps/Mobile`](Apps/Mobile/README.md).
 
