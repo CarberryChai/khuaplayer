@@ -3,10 +3,9 @@ import CoreMedia
 import Foundation
 import Speech
 
-// SpeechAnalyzer adapter for macOS 26 and later. Convert 16 kHz mono Int16
+// SpeechAnalyzer adapter. Convert 16 kHz mono Int16
 // reader input when the analyzer requests another format. Finalize inference
 // before releasing the app execution slot, and explicitly release locale leases.
-@available(macOS 26.0, *)
 final class CaptionTranscriber {
     struct Segment: Sendable {
         var start: Double
@@ -264,7 +263,6 @@ private final class CaptionCancellationCleanup: @unchecked Sendable {
 }
 
 // MARK: - On-demand language detection
-@available(macOS 26.0, *)
 enum CaptionLanguageProbe {
     /// Run one installed model per candidate language over the same audio sample.
     /// Select the highest duration-weighted mean confidence, not total confidence

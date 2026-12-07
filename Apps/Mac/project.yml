@@ -115,9 +115,7 @@ targets:
       - sdk: IOKit.framework
       - sdk: UniformTypeIdentifiers.framework
       - sdk: Speech.framework
-        weak: true
       - sdk: Translation.framework
-        weak: true
       - target: KhuaPlayerMediaCore
         embed: true
         codeSign: true
@@ -390,9 +388,7 @@ targets:
     dependencies:
       - sdk: AppKit.framework
       - sdk: SwiftUI.framework
-        weak: true
       - sdk: Translation.framework
-        weak: true
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(KHUA_BUNDLE_ID).CaptionsUI

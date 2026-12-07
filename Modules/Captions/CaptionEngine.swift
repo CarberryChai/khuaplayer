@@ -8,7 +8,6 @@ import Foundation
 // queue with throttled disk I/O; recognition and translation run in a detached
 // task. Public callbacks return to the main thread. The playback integration
 // consists of a read-only admission probe and delivery of subtitle events.
-@available(macOS 26.0, *)
 final class CaptionEngine: @unchecked Sendable {
     struct Configuration: Sendable {
         var mediaURL: URL

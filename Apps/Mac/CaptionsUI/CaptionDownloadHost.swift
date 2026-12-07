@@ -4,7 +4,6 @@ import Translation
 
 // On-demand download UI. The app owns the panel independently of the initiating
 // playback window. SwiftUI remains confined to this dynamically loaded framework.
-@available(macOS 26.0, *)
 private struct DownloadHostView: View {
     let configuration: TranslationSession.Configuration
     let run: @MainActor (TranslationSession) async -> Void
@@ -18,7 +17,6 @@ private struct DownloadHostView: View {
     }
 }
 
-@available(macOS 26.0, *)
 @MainActor
 private final class DownloadRequest: NSObject, NSWindowDelegate {
     let id: String
@@ -118,15 +116,11 @@ private final class DownloadRequest: NSObject, NSWindowDelegate {
 
 @objc(SPCaptionDownloadHost)
 public final class SPCaptionDownloadHost: NSObject {
-    @MainActor private static var requests: [String: AnyObject] = [:]
+    @MainActor private static var requests: [String: DownloadRequest] = [:]
 
     @MainActor @objc(downloadWithSource:target:window:requestID:completion:)
     public static func download(withSource source: NSString, target: NSString, window: NSWindow?,
                                 requestID: NSString, completion: @escaping (NSError?) -> Void) {
-        guard #available(macOS 26.0, *) else {
-            completion(NSError(domain: NSCocoaErrorDomain, code: NSFeatureUnsupportedError))
-            return
-        }
         let id = requestID as String
         guard requests[id] == nil else {
             completion(NSError(domain: NSCocoaErrorDomain, code: NSUserCancelledError))
@@ -139,8 +133,7 @@ public final class SPCaptionDownloadHost: NSObject {
 
     @MainActor @objc(cancelWithRequestID:)
     public static func cancel(requestID: NSString) {
-        guard #available(macOS 26.0, *) else { return }
-        (requests[requestID as String] as? DownloadRequest)?.cancel()
+        requests[requestID as String]?.cancel()
     }
 
     @MainActor fileprivate static func remove(_ id: String) {

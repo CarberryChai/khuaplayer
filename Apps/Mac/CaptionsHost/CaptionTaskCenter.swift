@@ -4,7 +4,6 @@ import UniformTypeIdentifiers
 // One app-owned caption execution slot with a FIFO queue. Tasks outlive their
 // presenting windows; reopening the same media reattaches its display. Stop
 // discards unfinished work. Construction is deferred until the first request.
-@available(macOS 26.0, *)
 @MainActor
 final class CaptionTaskCenter {
     static let shared = CaptionTaskCenter()

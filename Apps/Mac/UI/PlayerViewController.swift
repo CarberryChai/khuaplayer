@@ -287,14 +287,9 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
     private var pendingExternalSubtitleURL: URL?
     private var userTouchedSubtitleSelection = false
 
-    private var captionsControllerStorage: AnyObject?
+    private var captions: CaptionsController?
     private var captionsAutomationFired = false
     private var captionsAttachChecked = false
-    @available(macOS 26.0, *)
-    private var captions: CaptionsController? {
-        captionsControllerStorage as? CaptionsController
-    }
-    @available(macOS 26.0, *)
     private func captionsController() -> CaptionsController {
         if let c = captions { return c }
         let c = CaptionsController()
@@ -307,7 +302,7 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
         c.onDisplaySelection = { [weak self] in
             self?.core?.cancelPendingSubtitleLoad()
         }
-        captionsControllerStorage = c
+        captions = c
         return c
     }
     private var lastSaveTime: TimeInterval = 0
@@ -1704,7 +1699,7 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
         let previousRecentRecordedThisOpen = recentRecordedThisOpen
         let previousReplayResumeResetArmedPath = replayResumeResetArmedPath
         hasMediaSession = true
-        captionsRegisterCore(core)
+        CaptionProbeRegistry.register(core)
         openMediaPath = stdPath
         recentRecordedThisOpen = false
         replayResumeResetArmedPath = nil
@@ -2223,10 +2218,7 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
             spReleaseSecurityScopedGrant(url)
             return
         }
-        let captionSelection: Int?
-        if #available(macOS 26.0, *) {
-            captionSelection = captions?.beginExternalSubtitleSelection()
-        } else { captionSelection = nil }
+        let captionSelection = captions?.beginExternalSubtitleSelection()
         // This path is explicit user input (panel/drop/menu, including a file
         // supplied with the media open), unlike silent directory autoload.
         // Its bounded file read outranks catalogue/OpenPanel background I/O.
@@ -2242,7 +2234,7 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
                 spReleaseSecurityScopedGrant(url)
                 return
             }
-            if #available(macOS 26.0, *), let captionSelection {
+            if let captionSelection {
                 self.captions?.completeExternalSubtitleSelection(captionSelection, succeeded: ok)
             }
             guard ok else {
@@ -2264,7 +2256,7 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
             }
         }
         if !accepted {
-            if #available(macOS 26.0, *), let captionSelection {
+            if let captionSelection {
                 captions?.completeExternalSubtitleSelection(captionSelection, succeeded: false)
             }
             spReleaseSecurityScopedGrant(url)
@@ -4444,7 +4436,7 @@ extension PlayerViewController: NSMenuDelegate {
             off.target = self
             off.tag = -1
 
-            off.state = (cur == -1 && externalActive == nil && !captionsDisplayActive) ? .on : .off
+            off.state = (cur == -1 && externalActive == nil && !(captions?.displayActive ?? false)) ? .on : .off
             menu.addItem(off)
             if !tracks.isEmpty {
                 menu.addItem(.separator())
@@ -4471,7 +4463,7 @@ extension PlayerViewController: NSMenuDelegate {
                     menu.addItem(item)
                 }
             }
-            if let item = captionsTrackMenuItem() {
+            if let item = captions?.trackMenuItem() {
                 menu.addItem(.separator())
                 menu.addItem(item)
             }
@@ -4495,11 +4487,9 @@ extension PlayerViewController: NSMenuDelegate {
                 item.target = self
                 item.representedObject = entry.path
                 item.toolTip = entry.path
-                if #available(macOS 14.0, *) {
-                    item.badge = NSMenuItemBadge(string: entry.isFinished
-                        ? L("welcome.finished")
-                        : String(format: L("welcome.remainFmt"), entry.remainingText))
-                }
+                item.badge = NSMenuItemBadge(string: entry.isFinished
+                    ? L("welcome.finished")
+                    : String(format: L("welcome.remainFmt"), entry.remainingText))
                 menu.addItem(item)
             }
             // Clearing this list preserves resume positions. Full privacy cleanup
@@ -4537,7 +4527,6 @@ extension PlayerViewController: NSMenuDelegate {
 
 extension PlayerViewController {
     @objc func generateCaptionsAction(_ sender: Any?) {
-        guard #available(macOS 26.0, *) else { return }
         if let ctx = captionsMediaContext() {
             captionsController().menuAction(context: ctx)
         } else if let task = CaptionTaskCenter.shared.backgroundTask {
@@ -4547,17 +4536,14 @@ extension PlayerViewController {
     }
 
     var captionsMenuAvailable: Bool {
-        if #available(macOS 26.0, *) { return SPPlayerCore.fullFeatureTier() && (hasMediaSession || CaptionTaskCenter.shared.backgroundTask != nil) }
-        return false
+        SPPlayerCore.fullFeatureTier() && (hasMediaSession || CaptionTaskCenter.shared.backgroundTask != nil)
     }
 
     private func captionsRefreshMenuTitle(_ item: NSMenuItem) {
-        guard #available(macOS 26.0, *) else { return }
         let url = hasMediaSession && currentMediaIndex >= 0 && currentMediaIndex < mediaList.count ? mediaList[currentMediaIndex] : nil
         item.title = CaptionTaskCenter.shared.menuTitle(forMedia: url)
     }
 
-    @available(macOS 26.0, *)
     private func captionsMediaContext() -> CaptionsController.MediaContext? {
         guard let core, hasMediaSession, let window = view.window,
               currentMediaIndex >= 0, currentMediaIndex < mediaList.count else { return nil }
@@ -4575,30 +4561,14 @@ extension PlayerViewController {
             uiLanguage: AppLanguage.current ?? Locale.preferredLanguages.first ?? "en")
     }
 
-    private var captionsDisplayActive: Bool {
-        if #available(macOS 26.0, *) { return captions?.displayActive ?? false }
-        return false
-    }
-
-    private func captionsTrackMenuItem() -> NSMenuItem? {
-        if #available(macOS 26.0, *) { return captions?.trackMenuItem() }
-        return nil
-    }
-
     private func captionsMediaWillClose(unregisterCore: Bool = true) {
         captionsAttachChecked = false
-        if #available(macOS 26.0, *) {
-            if unregisterCore, let core { CaptionProbeRegistry.unregister(core) }
-            captions?.mediaWillClose()
-        }
-    }
-
-    private func captionsRegisterCore(_ core: SPPlayerCore) {
-        if #available(macOS 26.0, *) { CaptionProbeRegistry.register(core) }
+        if unregisterCore, let core { CaptionProbeRegistry.unregister(core) }
+        captions?.mediaWillClose()
     }
 
     private func captionsAttachIfNeeded() {
-        guard #available(macOS 26.0, *), !captionsAttachChecked, hasMediaSession, view.window != nil else { return }
+        guard !captionsAttachChecked, hasMediaSession, view.window != nil else { return }
         captionsAttachChecked = true
         guard currentMediaIndex >= 0, currentMediaIndex < mediaList.count,
               (CaptionTaskCenter.shared.task(forMedia: mediaList[currentMediaIndex])
@@ -4609,11 +4579,11 @@ extension PlayerViewController {
 
     private func captionsUserSelectedOtherSubtitle() {
         core?.cancelPendingSubtitleLoad()
-        if #available(macOS 26.0, *) { captions?.userSelectedOtherSubtitle() }
+        captions?.userSelectedOtherSubtitle()
     }
 
     private func captionsAutomationHookIfNeeded() {
-        guard #available(macOS 26.0, *), !captionsAutomationFired else { return }
+        guard !captionsAutomationFired else { return }
         guard let spec = Self.captionsAutomationSpec else { captionsAutomationFired = true; return }
         guard let ctx = captionsMediaContext() else { return }
         captionsAutomationFired = true

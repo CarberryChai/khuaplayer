@@ -28,8 +28,7 @@ import AppKit
     private func windowControllerWillClose(_ wc: PlayerWindowController) {
         let isLast = windowControllers.count <= 1
         wc.playerViewController.handleWindowClose(destroyingWindow: !isLast)
-        if isLast, #available(macOS 26.0, *), let notice = CaptionTaskCenter.shared.backgroundNotice {
-
+        if isLast, let notice = CaptionTaskCenter.shared.backgroundNotice {
             wc.playerViewController.showWelcomeNotice(notice)
         }
         guard !isLast else { return }
@@ -43,7 +42,7 @@ import AppKit
     }
 
     @objc func generateCaptionsAction(_ sender: Any?) {
-        guard #available(macOS 26.0, *), let t = CaptionTaskCenter.shared.backgroundTask else { return }
+        guard let t = CaptionTaskCenter.shared.backgroundTask else { return }
         if t.isFinished && !t.isRetryingSave { CaptionTaskCenter.shared.presentSaveRecovery(for: t, in: nil) }
         else { CaptionTaskCenter.shared.presentStatusDialog(for: t, in: nil) }
     }
@@ -56,7 +55,6 @@ import AppKit
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
         if menuItem.action == #selector(generateCaptionsAction(_:)) {
-            guard #available(macOS 26.0, *) else { return false }
             menuItem.title = CaptionTaskCenter.shared.menuTitle(forMedia: nil)
             return CaptionTaskCenter.shared.backgroundTask != nil
         }
@@ -283,7 +281,7 @@ import AppKit
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
 
-        if #available(macOS 26.0, *), !CaptionTaskCenter.shared.confirmQuitIfNeeded() { return .terminateCancel }
+        if !CaptionTaskCenter.shared.confirmQuitIfNeeded() { return .terminateCancel }
 
         for wc in windowControllers {
             wc.playerViewController.flushResumePositionNow(forceDiskSync: true)

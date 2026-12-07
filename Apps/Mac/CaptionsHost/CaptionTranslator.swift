@@ -2,11 +2,10 @@ import AppKit
 import Foundation
 import Translation
 
-// Translation adapter for macOS 26 and later. The headless session requires
+// Translation adapter. The headless session requires
 // installed language packs; downloads use a separately loaded UI framework.
 // Prefer high-fidelity translation where supported, batch complete sentences,
 // and normalize Chinese output to the requested writing system.
-@available(macOS 26.0, *)
 final class CaptionTranslator {
     enum TranslatorError: Error {
         case notInstalled
@@ -40,10 +39,7 @@ final class CaptionTranslator {
     }
 
     private func makeSession() -> TranslationSession {
-        if #available(macOS 26.4, *) {
-            return TranslationSession(installedSource: source, target: target, preferredStrategy: .highFidelity)
-        }
-        return TranslationSession(installedSource: source, target: target)
+        TranslationSession(installedSource: source, target: target, preferredStrategy: .highFidelity)
     }
 
     /// Create and warm a session on demand. Missing assets throw notInstalled so
@@ -106,7 +102,6 @@ final class CaptionTranslator {
 
 // The download UI framework is embedded but not linked into the startup path.
 // Load it on demand and invoke its Objective-C download entry point.
-@available(macOS 26.0, *)
 enum CaptionDownloadHostLoader {
     enum LoadError: Error { case frameworkMissing, classMissing }
 

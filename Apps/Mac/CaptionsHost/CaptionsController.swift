@@ -4,7 +4,6 @@ import NaturalLanguage
 // Window-level integration for menus, task submission and generated subtitle
 // display. Construct lazily outside the first-frame path. The app task center
 // owns execution; this controller attaches one window to its media's task.
-@available(macOS 26.0, *)
 @MainActor
 final class CaptionsController: NSObject {
     /// Capture session context at the action boundary without retaining the view controller.
@@ -825,7 +824,6 @@ final class CaptionStatusView: NSView {
 }
 
 // MARK: - Source and target options sheet
-@available(macOS 26.0, *)
 @MainActor
 final class CaptionSheet: NSObject {
     enum Mode {

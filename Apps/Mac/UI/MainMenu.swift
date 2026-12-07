@@ -232,7 +232,7 @@ import AppKit
         sizeItem.submenu = sizeMenu
         subMenu.addItem(sizeItem)
 
-        if #available(macOS 26.0, *), SPPlayerCore.fullFeatureTier() {
+        if SPPlayerCore.fullFeatureTier() {
             subMenu.addItem(.separator())
             subMenu.addItem(withTitle: L("menu.captions.generateOrTranslate"),
                             action: #selector(PlayerViewController.generateCaptionsAction(_:)),
