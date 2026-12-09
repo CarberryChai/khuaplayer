@@ -3820,12 +3820,7 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
     }
 
     private func layoutPinButton() {
-        guard let pinButton else { return }
-        var topInset: CGFloat = 0
-        if let win = view.window, let content = win.contentView {
-            topInset = content.bounds.maxY - win.contentLayoutRect.maxY
-        }
-        pinButton.place(in: view.bounds, topInset: topInset)
+        pinButton?.place(in: view.bounds)
     }
 
     private func applyWindowPinState(animated: Bool) {
@@ -3835,14 +3830,14 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
                 win.level = targetLevel
             }
         }
-        pinButton?.setPinned(windowPinState.isPinned)
+        pinButton?.setPinned(windowPinState.isPinned, animated: animated)
         pinButton?.setOverlayVisible(windowPinState.isButtonVisible, animated: animated)
     }
 
     func toggleWindowPin() {
         guard windowPinState.canToggle else { return }
         windowPinState.togglePinned()
-        applyWindowPinState(animated: false)
+        applyWindowPinState(animated: true)
         if isControlBarVisible {
             showControlsTemporarily()
         }
