@@ -185,6 +185,8 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
     private var isPlaylistDrawerOpen = false
     private var drawerDismissedByMouseDown = false
     private var shuffleQueue = SPShuffleQueue()
+    private var windowPinState = SPWindowPinState()
+    private var pinButton: SPWindowPinButton?
 
     private var repeatTimer: Timer?
     private var repeatAction: (() -> Void)?
@@ -271,7 +273,16 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
         }
     }
 
-    private var hasMediaSession = false
+    private var hasMediaSession = false {
+        didSet {
+            guard hasMediaSession != oldValue else { return }
+            windowPinState.hasMediaSession = hasMediaSession
+            if hasMediaSession {
+                windowPinState.isFullScreen = view.window?.styleMask.contains(.fullScreen) == true
+            }
+            applyWindowPinState(animated: false)
+        }
+    }
 
     var hasOpenMedia: Bool { hasMediaSession }
 
@@ -414,6 +425,7 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
         } else {
             setupControlBar()
         }
+        installPinButtonIfNeeded()
         replayCoreState()
         playbackCursor = SPPlaybackCursorController(view: playerView)
         playbackCursor?.setHasVideo(hasVideoSession)
@@ -569,6 +581,25 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
         })
 
         observerTokens.append(NotificationCenter.default.addObserver(
+            forName: NSWindow.willEnterFullScreenNotification, object: win, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.windowPinState.isFullScreen = true
+                self.applyWindowPinState(animated: false)
+            }
+        })
+        observerTokens.append(NotificationCenter.default.addObserver(
+            forName: NSWindow.didExitFullScreenNotification, object: win, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.windowPinState.isFullScreen = false
+                self.applyWindowPinState(animated: false)
+            }
+        })
+
+        observerTokens.append(NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification,
             object: nil, queue: .main
         ) { [weak self] _ in
@@ -600,6 +631,7 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
         guard chromeInstalled else { return }
         chromePresenter?.layout(in: view.bounds)
         playlistDrawer?.layout(in: view.bounds)
+        layoutPinButton()
         if let idleHint, !idleHint.isHidden { layoutIdleHint() }
         if let overlay = compareOverlay, !overlay.isHidden { layoutCompareOverlay() }
         if let hud = turboHUD, !hud.isHidden { layoutTurboHUD() }
@@ -1004,6 +1036,10 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
 
         guard hasMediaSession else { return }
         hideDeadline = ProcessInfo.processInfo.systemUptime + 2.5
+        if !windowPinState.isChromeVisible {
+            windowPinState.isChromeVisible = true
+            applyWindowPinState(animated: true)
+        }
         guard !isControlBarVisible else { return }
         isControlBarVisible = true
         if Self.dbg { NSLog("[Chrome] 显示") }
@@ -1032,7 +1068,7 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
 
     private func hideControls() {
         guard isControlBarVisible else { return }
-        if isScrubbing || isPlaylistDrawerOpen || (chrome?.isVolumePopoverActive == true) {
+        if isScrubbing || isPlaylistDrawerOpen || (chrome?.isVolumePopoverActive == true) || (pinButton?.isHovered == true) {
             armHideTimer(after: 1.0)
             return
         }
@@ -1043,6 +1079,8 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
         }
         isControlBarVisible = false
         if Self.dbg { NSLog("[Chrome] 空闲隐藏") }
+        windowPinState.isChromeVisible = false
+        applyWindowPinState(animated: true)
         chromePresenter?.hide()
         playbackCursor?.setChromeHidden(true)
     }
@@ -1052,6 +1090,8 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
         hideControlsTimer?.invalidate()
         hideControlsTimer = nil
         isControlBarVisible = false
+        windowPinState.isChromeVisible = false
+        applyWindowPinState(animated: true)
         chromePresenter?.hide()
         playbackCursor?.setChromeHidden(true)
     }
@@ -2286,6 +2326,8 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
         recentOpenSettled = recentOpenToken
         playlistScanGeneration &+= 1
         cancelDirectoryScanForSessionBoundary()
+        windowPinState.resetForClosedSession()
+        applyWindowPinState(animated: false)
         guard let core else {
 #if SP_APP_STORE
             releaseActiveSubtitleGrant()
@@ -2381,7 +2423,9 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
             self?.refreshPlaylistDrawerSnapshot()
 #endif
         }
-        if let chrome {
+        if let pinButton {
+            view.addSubview(drawer, positioned: .above, relativeTo: pinButton)
+        } else if let chrome {
             view.addSubview(drawer, positioned: .above, relativeTo: chrome)
         } else {
             view.addSubview(drawer, positioned: .above, relativeTo: playerView)
@@ -2397,7 +2441,9 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
 
     private func setPlaylistDrawerOpen(_ open: Bool, animated: Bool) {
         isPlaylistDrawerOpen = open
+        windowPinState.isDrawerOpen = open
         chrome?.setDrawerOpen(open)
+        applyWindowPinState(animated: animated)
         if open {
             _ = ensurePlaylistDrawer()
             syncPlaylistDrawerContent()
@@ -3653,6 +3699,10 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
     }
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if menuItem.action == #selector(toggleWindowPinAction(_:)) {
+            menuItem.state = windowPinState.isPinned ? .on : .off
+            return windowPinState.canToggle
+        }
         if menuItem.action == #selector(frameInterpolationAction(_:)) {
             return hasVideoSession
         }
@@ -3744,6 +3794,62 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
     @objc func seekBackwardAction(_ sender: Any?) { perform(.seekRelative(-5)) }
     @objc func seekForwardBigAction(_ sender: Any?) { perform(.seekRelative(30)) }
     @objc func seekBackwardBigAction(_ sender: Any?) { perform(.seekRelative(-30)) }
+    private func installPinButtonIfNeeded() {
+        guard pinButton == nil else { return }
+        let isZH = AppLanguage.effectiveLanguage(for: AppLanguage.current)?.hasPrefix("zh") == true
+        let btn = SPWindowPinButton(
+            pinToolTip: isZH ? "置顶窗口" : "Float on Top",
+            unpinToolTip: isZH ? "取消置顶" : "Unpin Window"
+        )
+        btn.onToggle = { [weak self] in self?.toggleWindowPin() }
+        btn.onHoverChanged = { [weak self] inside in
+            if inside {
+                self?.showControlsTemporarily()
+            }
+        }
+        if let drawer = playlistDrawer {
+            view.addSubview(btn, positioned: .below, relativeTo: drawer)
+        } else if let chrome {
+            view.addSubview(btn, positioned: .above, relativeTo: chrome)
+        } else {
+            view.addSubview(btn, positioned: .above, relativeTo: playerView)
+        }
+        pinButton = btn
+        layoutPinButton()
+        applyWindowPinState(animated: false)
+    }
+
+    private func layoutPinButton() {
+        guard let pinButton else { return }
+        var topInset: CGFloat = 0
+        if let win = view.window, let content = win.contentView {
+            topInset = content.bounds.maxY - win.contentLayoutRect.maxY
+        }
+        pinButton.place(in: view.bounds, topInset: topInset)
+    }
+
+    private func applyWindowPinState(animated: Bool) {
+        if let win = view.window {
+            let targetLevel = windowPinState.effectiveWindowLevel
+            if win.level != targetLevel {
+                win.level = targetLevel
+            }
+        }
+        pinButton?.setPinned(windowPinState.isPinned)
+        pinButton?.setOverlayVisible(windowPinState.isButtonVisible, animated: animated)
+    }
+
+    func toggleWindowPin() {
+        guard windowPinState.canToggle else { return }
+        windowPinState.togglePinned()
+        applyWindowPinState(animated: false)
+        if isControlBarVisible {
+            showControlsTemporarily()
+        }
+    }
+
+    @objc func toggleWindowPinAction(_ sender: Any?) { toggleWindowPin() }
+
     @objc func toggleFullscreenAction(_ sender: Any?) { perform(.toggleFullscreen) }
 
     private func seekWithRepeat(_ step: Double, ownerKeyCode: UInt16) {

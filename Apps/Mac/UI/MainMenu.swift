@@ -244,6 +244,7 @@ import AppKit
         let viewMenu = NSMenu(title: L("menu.view"))
         viewItem.submenu = viewMenu
         viewMenu.addItem(withTitle: L("menu.toggleFullscreen"), action: #selector(PlayerViewController.toggleFullscreenAction(_:)), keyEquivalent: "f")
+        viewMenu.addItem(withTitle: isZH ? "置顶窗口" : "Float on Top", action: #selector(PlayerViewController.toggleWindowPinAction(_:)), keyEquivalent: "")
 
         let aspectItem = NSMenuItem(title: L("menu.aspect"), action: nil, keyEquivalent: "")
         let aspectMenu = NSMenu(title: L("menu.aspect"))
