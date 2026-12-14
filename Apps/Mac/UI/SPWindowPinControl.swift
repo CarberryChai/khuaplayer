@@ -53,7 +53,7 @@ final class SPWindowPinButton: NSButton {
     static let symbolPointSize: CGFloat = 11
     static let rightMargin: CGFloat = 6
     static let topMargin: CGFloat = 6
-    static let unpinnedAngleRadians: CGFloat = -.pi / 4
+    static let unpinnedAngleRadians: CGFloat = .pi / 4
 
     var onToggle: (() -> Void)?
     var onHoverChanged: ((Bool) -> Void)?
