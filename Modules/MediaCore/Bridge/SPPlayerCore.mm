@@ -3488,6 +3488,12 @@ static BOOL spProbeStreamEmitsBFrames(NSString *path) {
         _state == SPPlayerStateFailed) {
         return;
     }
+    if (!precise && forward && _duration > 0 && seconds >= _duration - 1e-6) {
+        if (_state == SPPlayerStateEnded) {
+            return;
+        }
+        precise = YES;
+    }
     double clamped = MAX(0.0, MIN(seconds, _duration));
 
     clamped = [self resilientSnapSeekSeconds:clamped forward:forward];
