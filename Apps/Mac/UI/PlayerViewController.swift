@@ -2147,11 +2147,12 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
     /// The only PlayerVC path that calls Core's seek primitive. Keeping the
     /// foreground-storage notification here prevents future timeline/burst
     /// entry points from silently bypassing the background-I/O priority rule.
+    @discardableResult
     private func issueForegroundSeek(to target: Double,
                                      precise: Bool = true,
-                                     forward: Bool = false) {
+                                     forward: Bool = false) -> Bool {
         yieldDirectoryScanToForegroundIO()
-        core?.seek(to: target, precise: precise, forward: forward)
+        return core?.seek(to: target, precise: precise, forward: forward) ?? false
     }
 
     private func cancelDirectoryScanForSessionBoundary() {
@@ -3088,9 +3089,10 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
             lastRelSeekTarget = -1
             issueForegroundSeek(to: target)
         case .seekCoarse(let target, let forward):
-            lastRelSeekTarget = target
-            lastRelSeekAt = ProcessInfo.processInfo.systemUptime
-            issueForegroundSeek(to: target, precise: false, forward: forward)
+            if issueForegroundSeek(to: target, precise: false, forward: forward) {
+                lastRelSeekTarget = target
+                lastRelSeekAt = ProcessInfo.processInfo.systemUptime
+            }
         case .setPlaybackRate(let rate):
             core?.setPlaybackRate(rate)
             if let core {
@@ -4273,6 +4275,8 @@ final class PlayerViewController: NSViewController, SPPlayerCoreDelegate, NSMenu
         isScrubbing = false
         lastCoarseSeekAt = 0
         lastCoarseTarget = -1
+        lastRelSeekTarget = -1
+        lastRelSeekAt = 0
 
         if scrubMuteEngaged {
             scrubMuteEngaged = false

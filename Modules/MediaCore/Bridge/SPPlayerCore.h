@@ -150,17 +150,19 @@ NS_SWIFT_UI_ACTOR
 - (void)play;
 - (void)pause;
 - (void)togglePlayPause;
-- (void)seekTo:(double)seconds;
+- (BOOL)seekTo:(double)seconds;
 // precise=NO performs a coarse seek that completes when the selected keyframe is
 // displayed (~20 ms, independent of GOP duration) instead of decoding forward
 // to the exact target. Timeline clicks and drags intentionally stop at that
 // keyframe. Repeated arrow-key seeks show intermediate keyframes; the UI issues
 // one precise seek when the key is released.
-- (void)seekTo:(double)seconds precise:(BOOL)precise;
+- (BOOL)seekTo:(double)seconds precise:(BOOL)precise;
 // forward=YES applies only to coarse seeks and selects the first keyframe after
 // the target. Relative forward steps use it so a GOP longer than the step does
 // not repeatedly resolve to the current keyframe.
-- (void)seekTo:(double)seconds precise:(BOOL)precise forward:(BOOL)forward;
+// Returns NO when the current state ignores the seek (idle, opening, failed, or
+// a forward coarse seek at/past duration while ended); otherwise YES.
+- (BOOL)seekTo:(double)seconds precise:(BOOL)precise forward:(BOOL)forward;
 // Latest-wins advisory prefetch for the hovered keyframe region. It may warm
 // file pages without changing playback position or seek semantics.
 - (void)prefetchScrubHintAt:(double)seconds;

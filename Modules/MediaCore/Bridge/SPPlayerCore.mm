@@ -3475,22 +3475,22 @@ static BOOL spProbeStreamEmitsBFrames(NSString *path) {
     }
 }
 
-- (void)seekTo:(double)seconds {
-    [self seekTo:seconds precise:YES];
+- (BOOL)seekTo:(double)seconds {
+    return [self seekTo:seconds precise:YES];
 }
 
-- (void)seekTo:(double)seconds precise:(BOOL)precise {
-    [self seekTo:seconds precise:precise forward:NO];
+- (BOOL)seekTo:(double)seconds precise:(BOOL)precise {
+    return [self seekTo:seconds precise:precise forward:NO];
 }
 
-- (void)seekTo:(double)seconds precise:(BOOL)precise forward:(BOOL)forward {
+- (BOOL)seekTo:(double)seconds precise:(BOOL)precise forward:(BOOL)forward {
     if (_state == SPPlayerStateIdle || _state == SPPlayerStateOpening ||
         _state == SPPlayerStateFailed) {
-        return;
+        return NO;
     }
     if (!precise && forward && _duration > 0 && seconds >= _duration - 1e-6) {
         if (_state == SPPlayerStateEnded) {
-            return;
+            return NO;
         }
         precise = YES;
     }
@@ -3552,6 +3552,7 @@ static BOOL spProbeStreamEmitsBFrames(NSString *path) {
     } else if (wasPaused) {
         [self armPausedSeekPresentation];
     }
+    return YES;
 }
 
 - (void)armPausedSeekPresentation {
