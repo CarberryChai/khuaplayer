@@ -101,6 +101,7 @@ final class MobileStorageTests: XCTestCase {
         let lib = LocalLibraryStore(vaultURL: vaultDir, stagingURL: stagingDir)
         XCTAssertEqual(lib.items.map(\.name), ["clip.mp4"])
         XCTAssertEqual(lib.storageFootprint.videoCount, 1)
+        XCTAssertEqual(lib.storageFootprint.imageCount, 0)
         XCTAssertEqual(lib.storageFootprint.totalLogicalBytes, 5)
         XCTAssertGreaterThan(lib.storageFootprint.totalAllocatedBytes, 0)
 
@@ -122,7 +123,76 @@ final class MobileStorageTests: XCTestCase {
         }
         XCTAssertTrue(lib.items.isEmpty)
         XCTAssertEqual(lib.storageFootprint.videoCount, 0)
+        XCTAssertEqual(lib.storageFootprint.imageCount, 0)
         XCTAssertEqual(lib.storageFootprint.totalAllocatedBytes, 0)
+    }
+
+    @MainActor
+    func testLocalLibraryStoreClassifiesMixedMediaAndTracksImageCounts() throws {
+        let rootDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("khua-mixed-lib-tests-\(UUID().uuidString)")
+        let vaultDir = rootDir.appendingPathComponent("Vault", isDirectory: true)
+        let stagingDir = rootDir.appendingPathComponent("Staging", isDirectory: true)
+        try FileManager.default.createDirectory(at: vaultDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: rootDir) }
+
+        let files: [(String, Int)] = [
+            ("b.JPG", 12),
+            ("a.HEIC", 10),
+            ("c.mp4", 20),
+            ("d.MOV", 21),
+            ("e.webp", 15),
+            ("f.mkv", 18),
+            ("notes.txt", 7)
+        ]
+        for (name, byteCount) in files {
+            try Data(repeating: 0x5A, count: byteCount).write(to: vaultDir.appendingPathComponent(name))
+        }
+
+        let lib = LocalLibraryStore(vaultURL: vaultDir, stagingURL: stagingDir)
+
+        XCTAssertEqual(
+            lib.items.map(\.name),
+            ["a.HEIC", "b.JPG", "c.mp4", "d.MOV", "e.webp", "f.mkv"]
+        )
+        XCTAssertEqual(lib.videoItems.map(\.name), ["c.mp4", "d.MOV", "f.mkv"])
+        XCTAssertEqual(lib.imageItems.map(\.name), ["a.HEIC", "b.JPG", "e.webp"])
+        XCTAssertTrue(lib.videoItems.allSatisfy { $0.kind == .video })
+        XCTAssertTrue(lib.imageItems.allSatisfy { $0.kind == .image })
+        XCTAssertEqual(lib.storageFootprint.videoCount, 3)
+        XCTAssertEqual(lib.storageFootprint.imageCount, 3)
+        XCTAssertEqual(lib.storageFootprint.totalLogicalBytes, 10 + 12 + 20 + 21 + 15 + 18)
+        XCTAssertGreaterThan(lib.storageFootprint.totalAllocatedBytes, 0)
+
+        let externalPhoto = rootDir.appendingPathComponent("moved.HEIC")
+        try Data(repeating: 0x11, count: 30).write(to: externalPhoto)
+        let moved = try lib.ingestMove(from: externalPhoto)
+        XCTAssertEqual(moved.kind, .image)
+        XCTAssertEqual(lib.storageFootprint.videoCount, 3)
+        XCTAssertEqual(lib.storageFootprint.imageCount, 4)
+
+        let externalCopy = rootDir.appendingPathComponent("copied.png")
+        try Data(repeating: 0x22, count: 40).write(to: externalCopy)
+        let copied = try lib.importCopy(from: externalCopy)
+        XCTAssertEqual(copied.kind, .image)
+        XCTAssertEqual(lib.storageFootprint.videoCount, 3)
+        XCTAssertEqual(lib.storageFootprint.imageCount, 5)
+        XCTAssertEqual(lib.storageFootprint.totalLogicalBytes, 96 + 30 + 40)
+
+        let jpg = try XCTUnwrap(lib.imageItems.first(where: { $0.name == "b.JPG" }))
+        lib.delete(jpg)
+        XCTAssertEqual(lib.storageFootprint.videoCount, 3)
+        XCTAssertEqual(lib.storageFootprint.imageCount, 4)
+        XCTAssertEqual(lib.storageFootprint.totalLogicalBytes, 96 + 30 + 40 - 12)
+
+        let video = try XCTUnwrap(lib.videoItems.first(where: { $0.name == "c.mp4" }))
+        lib.delete(video)
+        XCTAssertEqual(lib.storageFootprint.videoCount, 2)
+        XCTAssertEqual(lib.storageFootprint.imageCount, 4)
+        XCTAssertEqual(lib.storageFootprint.totalLogicalBytes, 96 + 30 + 40 - 12 - 20)
+        XCTAssertTrue(lib.videoItems.allSatisfy { $0.kind == .video })
+        XCTAssertTrue(lib.imageItems.allSatisfy { $0.kind == .image })
     }
 
     func testMediaSourceFactories() throws {
@@ -323,6 +393,8 @@ final class MobileStorageTests: XCTestCase {
 
         XCTAssertEqual(responseMessage, "usb_sample.mp4")
         XCTAssertEqual(lib.items.map(\.name), ["usb_sample.mp4"])
+        XCTAssertEqual(lib.storageFootprint.videoCount, 1)
+        XCTAssertEqual(lib.storageFootprint.imageCount, 0)
         let savedURL = try XCTUnwrap(lib.items.first?.url)
         XCTAssertEqual(try Data(contentsOf: savedURL), payload)
         let stagingFiles = try FileManager.default.contentsOfDirectory(atPath: stagingDir.path)

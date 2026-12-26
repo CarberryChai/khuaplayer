@@ -10,7 +10,7 @@ struct SettingsView: View {
             Form {
                 Section {
                     HStack {
-                        Label("私密视频总大小", systemImage: "internaldrive")
+                        Label("私密媒体总大小", systemImage: "internaldrive")
                         Spacer()
                         Text(
                             ByteCountFormatter.string(
@@ -29,10 +29,18 @@ struct SettingsView: View {
                             .foregroundStyle(.secondary)
                             .monospacedDigit()
                     }
+
+                    HStack {
+                        Label("图片数量", systemImage: "photo")
+                        Spacer()
+                        Text("\(libraryStore.storageFootprint.imageCount) 个")
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                    }
                 } header: {
                     Text("存储空间")
                 } footer: {
-                    Text("本地导入的视频存储在 App 私有目录，不会显示在系统「文件」App，也不会计入 iCloud 备份。")
+                    Text("本地导入的视频和图片存储在 App 私有目录，不会显示在系统「文件」App，也不会计入 iCloud 备份。")
                 }
 
                 Section {

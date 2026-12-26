@@ -1,6 +1,26 @@
 import Foundation
 import Observation
 
+enum LocalMediaKind: Sendable, Hashable {
+    case video
+    case image
+
+    static let imageExtensions: Set<String> = [
+        "jpg", "jpeg", "png", "heic", "heif", "gif", "webp", "bmp", "tif", "tiff", "avif"
+    ]
+
+    init?(pathExtension: String) {
+        let ext = pathExtension.lowercased()
+        if MediaFileTypes.supportedExtensions.contains(ext) {
+            self = .video
+        } else if Self.imageExtensions.contains(ext) {
+            self = .image
+        } else {
+            return nil
+        }
+    }
+}
+
 struct LocalMediaItem: Identifiable, Hashable, Sendable {
     let id: URL
     let url: URL
@@ -8,10 +28,12 @@ struct LocalMediaItem: Identifiable, Hashable, Sendable {
     let size: Int64
     let allocatedSize: Int64
     let modifiedDate: Date?
+    let kind: LocalMediaKind
 }
 
 struct VaultStorageFootprint: Equatable, Sendable {
     let videoCount: Int
+    let imageCount: Int
     let totalAllocatedBytes: Int64
     let totalLogicalBytes: Int64
 }
@@ -36,10 +58,19 @@ final class LocalLibraryStore {
     private(set) var items: [LocalMediaItem] = []
     private(set) var storageFootprint = VaultStorageFootprint(
         videoCount: 0,
+        imageCount: 0,
         totalAllocatedBytes: 0,
         totalLogicalBytes: 0
     )
     private(set) var lastError: String?
+
+    var videoItems: [LocalMediaItem] {
+        items.filter { $0.kind == .video }
+    }
+
+    var imageItems: [LocalMediaItem] {
+        items.filter { $0.kind == .image }
+    }
 
     @ObservationIgnored let vaultURL: URL
     @ObservationIgnored let stagingURL: URL
@@ -78,11 +109,18 @@ final class LocalLibraryStore {
             options: [.skipsHiddenFiles]
         ) else {
             items = []
-            storageFootprint = VaultStorageFootprint(videoCount: 0, totalAllocatedBytes: 0, totalLogicalBytes: 0)
+            storageFootprint = VaultStorageFootprint(
+                videoCount: 0,
+                imageCount: 0,
+                totalAllocatedBytes: 0,
+                totalLogicalBytes: 0
+            )
             return
         }
 
         var loaded: [LocalMediaItem] = []
+        var videoCount = 0
+        var imageCount = 0
         var totalAllocated: Int64 = 0
         var totalLogical: Int64 = 0
 
@@ -90,26 +128,33 @@ final class LocalLibraryStore {
             guard let vals = try? url.resourceValues(forKeys: Set(keys)),
                   vals.isRegularFile == true
             else { continue }
-            let ext = url.pathExtension.lowercased()
-            guard MediaFileTypes.supportedExtensions.contains(ext) else { continue }
+            guard let kind = LocalMediaKind(pathExtension: url.pathExtension) else { continue }
             let logical = Int64(vals.fileSize ?? 0)
             let allocated = Int64(vals.totalFileAllocatedSize ?? vals.fileAllocatedSize ?? vals.fileSize ?? 0)
             totalLogical += logical
             totalAllocated += allocated
+            switch kind {
+            case .video:
+                videoCount += 1
+            case .image:
+                imageCount += 1
+            }
             loaded.append(LocalMediaItem(
                 id: url,
                 url: url,
                 name: url.lastPathComponent,
                 size: logical,
                 allocatedSize: allocated,
-                modifiedDate: vals.contentModificationDate
+                modifiedDate: vals.contentModificationDate,
+                kind: kind
             ))
         }
 
         loaded.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
         items = loaded
         storageFootprint = VaultStorageFootprint(
-            videoCount: loaded.count,
+            videoCount: videoCount,
+            imageCount: imageCount,
             totalAllocatedBytes: totalAllocated,
             totalLogicalBytes: totalLogical
         )
@@ -252,7 +297,8 @@ final class LocalLibraryStore {
             name: destURL.lastPathComponent,
             size: logical,
             allocatedSize: allocated,
-            modifiedDate: Date()
+            modifiedDate: Date(),
+            kind: LocalMediaKind(pathExtension: destURL.pathExtension) ?? .video
         )
     }
 
