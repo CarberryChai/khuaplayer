@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import SwiftUI
+import UIKit
 import XCTest
 @testable import KhuaMobile
 
@@ -193,6 +194,92 @@ final class MobileStorageTests: XCTestCase {
         XCTAssertEqual(lib.storageFootprint.totalLogicalBytes, 96 + 30 + 40 - 12 - 20)
         XCTAssertTrue(lib.videoItems.allSatisfy { $0.kind == .video })
         XCTAssertTrue(lib.imageItems.allSatisfy { $0.kind == .image })
+    }
+
+    @MainActor
+    func testLocalLibraryStoreValidatesExtensionsAndExpectedKinds() throws {
+        let rootDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("khua-validate-lib-tests-\(UUID().uuidString)")
+        let vaultDir = rootDir.appendingPathComponent("Vault", isDirectory: true)
+        let stagingDir = rootDir.appendingPathComponent("Staging", isDirectory: true)
+        try FileManager.default.createDirectory(at: vaultDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: rootDir) }
+
+        try Data(repeating: 0x33, count: 64).write(to: vaultDir.appendingPathComponent("raw.DNG"))
+        let lib = LocalLibraryStore(vaultURL: vaultDir, stagingURL: stagingDir)
+        XCTAssertEqual(lib.imageItems.map(\.name), ["raw.DNG"])
+        XCTAssertEqual(lib.storageFootprint.imageCount, 1)
+        XCTAssertEqual(lib.storageFootprint.videoCount, 0)
+
+        let unsupportedTxt = rootDir.appendingPathComponent("notes.txt")
+        try Data("hello".utf8).write(to: unsupportedTxt)
+        XCTAssertThrowsError(try lib.ingestMove(from: unsupportedTxt)) { error in
+            XCTAssertEqual(error as? LocalLibraryError, .unsupportedFileType("txt"))
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: unsupportedTxt.path))
+
+        let unsupportedPdf = rootDir.appendingPathComponent("doc.pdf")
+        try Data("pdf".utf8).write(to: unsupportedPdf)
+        XCTAssertThrowsError(try lib.importCopy(from: unsupportedPdf)) { error in
+            XCTAssertEqual(error as? LocalLibraryError, .unsupportedFileType("pdf"))
+        }
+        XCTAssertEqual(lib.storageFootprint.imageCount, 1)
+        XCTAssertEqual(lib.storageFootprint.videoCount, 0)
+
+        let videoFile = rootDir.appendingPathComponent("clip.mp4")
+        try Data(repeating: 0x44, count: 32).write(to: videoFile)
+        XCTAssertThrowsError(try lib.ingestMove(from: videoFile, expectedKind: .image)) { error in
+            XCTAssertEqual(
+                error as? LocalLibraryError,
+                .unexpectedMediaKind(expected: .image, actual: .video)
+            )
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: videoFile.path))
+
+        let imageFile = rootDir.appendingPathComponent("photo.jpg")
+        try Data(repeating: 0x55, count: 32).write(to: imageFile)
+        XCTAssertThrowsError(try lib.importCopy(from: imageFile, expectedKind: .video)) { error in
+            XCTAssertEqual(
+                error as? LocalLibraryError,
+                .unexpectedMediaKind(expected: .video, actual: .image)
+            )
+        }
+        XCTAssertEqual(lib.storageFootprint.imageCount, 1)
+        XCTAssertEqual(lib.storageFootprint.videoCount, 0)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: vaultDir.path), ["raw.DNG"])
+    }
+
+    @MainActor
+    func testDeletingImageEvictsThumbnailCache() async throws {
+        let rootDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("khua-delete-cache-tests-\(UUID().uuidString)")
+        let vaultDir = rootDir.appendingPathComponent("Vault", isDirectory: true)
+        let stagingDir = rootDir.appendingPathComponent("Staging", isDirectory: true)
+        try FileManager.default.createDirectory(at: vaultDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: rootDir) }
+
+        let imageURL = vaultDir.appendingPathComponent("cached.png")
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        let image = UIGraphicsImageRenderer(size: CGSize(width: 200, height: 200), format: format).image { ctx in
+            UIColor.systemRed.setFill()
+            ctx.fill(CGRect(origin: .zero, size: CGSize(width: 200, height: 200)))
+        }
+        try XCTUnwrap(image.pngData()).write(to: imageURL)
+
+        let lib = LocalLibraryStore(vaultURL: vaultDir, stagingURL: stagingDir)
+        let item = try XCTUnwrap(lib.imageItems.first)
+
+        let loaded = await LocalImageLoader.thumbnail(for: item.url)
+        XCTAssertNotNil(loaded)
+        XCTAssertNotNil(LocalImageLoader.cachedThumbnail(for: item.url))
+
+        lib.delete(item)
+        XCTAssertNil(LocalImageLoader.cachedThumbnail(for: item.url))
+        XCTAssertTrue(lib.imageItems.isEmpty)
     }
 
     func testMediaSourceFactories() throws {

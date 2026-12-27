@@ -6,7 +6,7 @@ enum LocalMediaKind: Sendable, Hashable {
     case image
 
     static let imageExtensions: Set<String> = [
-        "jpg", "jpeg", "png", "heic", "heif", "gif", "webp", "bmp", "tif", "tiff", "avif"
+        "jpg", "jpeg", "png", "heic", "heif", "heics", "gif", "webp", "bmp", "tif", "tiff", "avif", "dng", "jp2"
     ]
 
     init?(pathExtension: String) {
@@ -17,6 +17,26 @@ enum LocalMediaKind: Sendable, Hashable {
             self = .image
         } else {
             return nil
+        }
+    }
+}
+
+enum LocalLibraryError: LocalizedError, Equatable, Sendable {
+    case unsupportedFileType(String)
+    case unexpectedMediaKind(expected: LocalMediaKind, actual: LocalMediaKind)
+
+    var errorDescription: String? {
+        switch self {
+        case .unsupportedFileType(let ext):
+            let label = ext.isEmpty ? "无扩展名" : ".\(ext)"
+            return "不支持的媒体格式（\(label)）。"
+        case .unexpectedMediaKind(let expected, _):
+            switch expected {
+            case .video:
+                return "当前入口仅支持导入视频或音频文件。"
+            case .image:
+                return "当前入口仅支持导入图片文件。"
+            }
         }
     }
 }
@@ -56,6 +76,8 @@ final class LocalLibraryStore {
     }
 
     private(set) var items: [LocalMediaItem] = []
+    private(set) var videoItems: [LocalMediaItem] = []
+    private(set) var imageItems: [LocalMediaItem] = []
     private(set) var storageFootprint = VaultStorageFootprint(
         videoCount: 0,
         imageCount: 0,
@@ -63,14 +85,6 @@ final class LocalLibraryStore {
         totalLogicalBytes: 0
     )
     private(set) var lastError: String?
-
-    var videoItems: [LocalMediaItem] {
-        items.filter { $0.kind == .video }
-    }
-
-    var imageItems: [LocalMediaItem] {
-        items.filter { $0.kind == .image }
-    }
 
     @ObservationIgnored let vaultURL: URL
     @ObservationIgnored let stagingURL: URL
@@ -109,6 +123,8 @@ final class LocalLibraryStore {
             options: [.skipsHiddenFiles]
         ) else {
             items = []
+            videoItems = []
+            imageItems = []
             storageFootprint = VaultStorageFootprint(
                 videoCount: 0,
                 imageCount: 0,
@@ -119,8 +135,8 @@ final class LocalLibraryStore {
         }
 
         var loaded: [LocalMediaItem] = []
-        var videoCount = 0
-        var imageCount = 0
+        var videos: [LocalMediaItem] = []
+        var images: [LocalMediaItem] = []
         var totalAllocated: Int64 = 0
         var totalLogical: Int64 = 0
 
@@ -133,13 +149,7 @@ final class LocalLibraryStore {
             let allocated = Int64(vals.totalFileAllocatedSize ?? vals.fileAllocatedSize ?? vals.fileSize ?? 0)
             totalLogical += logical
             totalAllocated += allocated
-            switch kind {
-            case .video:
-                videoCount += 1
-            case .image:
-                imageCount += 1
-            }
-            loaded.append(LocalMediaItem(
+            let item = LocalMediaItem(
                 id: url,
                 url: url,
                 name: url.lastPathComponent,
@@ -147,26 +157,45 @@ final class LocalLibraryStore {
                 allocatedSize: allocated,
                 modifiedDate: vals.contentModificationDate,
                 kind: kind
-            ))
+            )
+            loaded.append(item)
+            switch kind {
+            case .video:
+                videos.append(item)
+            case .image:
+                images.append(item)
+            }
         }
 
-        loaded.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        let byName: (LocalMediaItem, LocalMediaItem) -> Bool = {
+            $0.name.localizedStandardCompare($1.name) == .orderedAscending
+        }
+        loaded.sort(by: byName)
+        videos.sort(by: byName)
+        images.sort(by: byName)
         items = loaded
+        videoItems = videos
+        imageItems = images
         storageFootprint = VaultStorageFootprint(
-            videoCount: videoCount,
-            imageCount: imageCount,
+            videoCount: videos.count,
+            imageCount: images.count,
             totalAllocatedBytes: totalAllocated,
             totalLogicalBytes: totalLogical
         )
     }
 
     @discardableResult
-    func ingestMove(from sourceURL: URL, preferredFilename: String? = nil) throws -> LocalMediaItem {
+    func ingestMove(
+        from sourceURL: URL,
+        preferredFilename: String? = nil,
+        expectedKind: LocalMediaKind? = nil
+    ) throws -> LocalMediaItem {
         let fm = FileManager.default
         try fm.createDirectory(at: vaultURL, withIntermediateDirectories: true)
         Self.applyVaultProtection(to: vaultURL, isDirectory: true)
 
         let safeName = sanitizedFilename(preferredFilename: preferredFilename, fallbackURL: sourceURL)
+        let kind = try validatedKind(for: safeName, expectedKind: expectedKind)
         let resolvedSrc = sourceURL.resolvingSymlinksInPath()
         let resolvedVault = vaultURL.resolvingSymlinksInPath()
         if resolvedSrc.deletingLastPathComponent() == resolvedVault,
@@ -188,17 +217,24 @@ final class LocalLibraryStore {
 
         Self.applyVaultProtection(to: destURL, isDirectory: false)
         refresh()
-        return resolvedItem(at: destURL)
+        return resolvedItem(at: destURL, fallbackKind: kind)
     }
 
     @discardableResult
-    func importCopy(from sourceURL: URL, preferredFilename: String? = nil) throws -> LocalMediaItem {
+    func importCopy(
+        from sourceURL: URL,
+        preferredFilename: String? = nil,
+        expectedKind: LocalMediaKind? = nil
+    ) throws -> LocalMediaItem {
         let accessed = sourceURL.startAccessingSecurityScopedResource()
         defer {
             if accessed {
                 sourceURL.stopAccessingSecurityScopedResource()
             }
         }
+
+        let safeName = sanitizedFilename(preferredFilename: preferredFilename, fallbackURL: sourceURL)
+        let kind = try validatedKind(for: safeName, expectedKind: expectedKind)
 
         let fm = FileManager.default
         try fm.createDirectory(at: vaultURL, withIntermediateDirectories: true)
@@ -215,7 +251,6 @@ final class LocalLibraryStore {
             }
         }
 
-        let safeName = sanitizedFilename(preferredFilename: preferredFilename, fallbackURL: sourceURL)
         let destURL = uniqueDestinationURL(for: safeName)
 
         if resolvedSrc != destURL.resolvingSymlinksInPath() {
@@ -231,12 +266,13 @@ final class LocalLibraryStore {
         }
 
         refresh()
-        return resolvedItem(at: destURL)
+        return resolvedItem(at: destURL, fallbackKind: kind)
     }
 
     func delete(_ item: LocalMediaItem) {
         do {
             try FileManager.default.removeItem(at: item.url)
+            LocalImageLoader.removeCachedThumbnail(for: item.url)
             lastError = nil
             refresh()
         } catch {
@@ -284,7 +320,18 @@ final class LocalLibraryStore {
         return leaf
     }
 
-    private func resolvedItem(at destURL: URL) -> LocalMediaItem {
+    private func validatedKind(for filename: String, expectedKind: LocalMediaKind?) throws -> LocalMediaKind {
+        let ext = (filename as NSString).pathExtension.lowercased()
+        guard let kind = LocalMediaKind(pathExtension: ext) else {
+            throw LocalLibraryError.unsupportedFileType(ext)
+        }
+        if let expectedKind, kind != expectedKind {
+            throw LocalLibraryError.unexpectedMediaKind(expected: expectedKind, actual: kind)
+        }
+        return kind
+    }
+
+    private func resolvedItem(at destURL: URL, fallbackKind: LocalMediaKind) -> LocalMediaItem {
         if let match = items.first(where: { $0.url.standardizedFileURL == destURL.standardizedFileURL }) {
             return match
         }
@@ -298,7 +345,7 @@ final class LocalLibraryStore {
             size: logical,
             allocatedSize: allocated,
             modifiedDate: Date(),
-            kind: LocalMediaKind(pathExtension: destURL.pathExtension) ?? .video
+            kind: LocalMediaKind(pathExtension: destURL.pathExtension) ?? fallbackKind
         )
     }
 

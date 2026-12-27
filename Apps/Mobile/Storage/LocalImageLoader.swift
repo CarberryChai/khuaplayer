@@ -11,11 +11,21 @@ enum LocalImageLoader {
         cache.image(for: url)
     }
 
+    static func removeCachedThumbnail(for url: URL) {
+        cache.remove(for: url)
+    }
+
+    static func clearCache() {
+        cache.removeAll()
+    }
+
     static func thumbnail(for url: URL) async -> UIImage? {
         if let cached = cache.image(for: url) {
             return cached
         }
-        guard let image = await decode(url: url, maxPixelSize: thumbnailMaxPixelSize) else {
+        guard let image = await decode(url: url, maxPixelSize: thumbnailMaxPixelSize),
+              !Task.isCancelled
+        else {
             return nil
         }
         cache.store(image, for: url)
@@ -27,9 +37,16 @@ enum LocalImageLoader {
     }
 
     private static func decode(url: URL, maxPixelSize: CGFloat) async -> UIImage? {
-        let box = await Task.detached(priority: .userInitiated) {
-            SendableImage(image: decodeSync(url: url, maxPixelSize: maxPixelSize))
-        }.value
+        if Task.isCancelled { return nil }
+        let task = Task.detached(priority: .userInitiated) {
+            guard !Task.isCancelled else { return SendableImage(image: nil) }
+            return SendableImage(image: decodeSync(url: url, maxPixelSize: maxPixelSize))
+        }
+        let box = await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
         return box.image
     }
 
@@ -57,6 +74,7 @@ enum LocalImageLoader {
             kCGImageSourceShouldCacheImmediately: true,
             kCGImageSourceThumbnailMaxPixelSize: pixelSize
         ]
+        guard !Task.isCancelled else { return nil }
         guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
             return nil
         }
@@ -88,5 +106,13 @@ private final class ThumbnailCache: @unchecked Sendable {
             cost = Int(image.size.width * image.size.height * image.scale * image.scale * 4)
         }
         cache.setObject(image, forKey: url as NSURL, cost: cost)
+    }
+
+    func remove(for url: URL) {
+        cache.removeObject(forKey: url as NSURL)
+    }
+
+    func removeAll() {
+        cache.removeAllObjects()
     }
 }
