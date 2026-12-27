@@ -16,9 +16,10 @@ struct LocalPhotosTab: View {
                 emptyState
             } else {
                 LazyVGrid(columns: columns, spacing: 2) {
-                    ForEach(Array(photos.enumerated()), id: \.element.id) { index, item in
+                    ForEach(photos) { item in
                         Button {
-                            onOpenGallery(PhotoGallerySelection(items: photos, initialIndex: index))
+                            let initialIndex = photos.firstIndex(where: { $0.id == item.id }) ?? 0
+                            onOpenGallery(PhotoGallerySelection(items: photos, initialIndex: initialIndex))
                         } label: {
                             LocalPhotoCell(item: item)
                         }
@@ -39,9 +40,6 @@ struct LocalPhotosTab: View {
         .refreshable {
             libraryStore.refresh()
         }
-        .onAppear {
-            libraryStore.refresh()
-        }
     }
 
     private var emptyState: some View {
@@ -51,12 +49,12 @@ struct LocalPhotosTab: View {
             Text("可从相册或文件导入私密图片。")
         } actions: {
             VStack(spacing: 12) {
-                Button("从相册导入") {
+                Button("从相册导入图片") {
                     onImportFromPhotos()
                 }
                 .buttonStyle(.borderedProminent)
 
-                Button("从文件导入") {
+                Button("从文件导入图片") {
                     onImportFromFiles()
                 }
                 .buttonStyle(.bordered)
@@ -78,15 +76,13 @@ private struct LocalPhotoCell: View {
     }
 
     var body: some View {
-        GeometryReader { proxy in
-            ZStack {
-                Color(.secondarySystemFill)
+        Color(.secondarySystemFill)
+            .aspectRatio(1, contentMode: .fit)
+            .overlay {
                 if let thumbnail {
                     Image(uiImage: thumbnail)
                         .resizable()
                         .scaledToFill()
-                        .frame(width: proxy.size.width, height: proxy.size.height)
-                        .clipped()
                 } else if didFail {
                     Image(systemName: "exclamationmark.triangle")
                         .font(.title3)
@@ -95,15 +91,12 @@ private struct LocalPhotoCell: View {
                     ProgressView()
                 }
             }
-            .frame(width: proxy.size.width, height: proxy.size.height)
-        }
-        .aspectRatio(1, contentMode: .fit)
-        .clipped()
-        .contentShape(Rectangle())
-        .task(id: item.id) {
-            await loadThumbnail()
-        }
-        .accessibilityLabel(item.name)
+            .clipped()
+            .contentShape(Rectangle())
+            .task(id: item.id) {
+                await loadThumbnail()
+            }
+            .accessibilityHidden(true)
     }
 
     private func loadThumbnail() async {

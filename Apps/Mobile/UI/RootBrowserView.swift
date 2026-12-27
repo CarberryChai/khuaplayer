@@ -4,37 +4,34 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
-private enum LocalSection: String, CaseIterable, Identifiable {
-    case videos
-    case photos
+private enum MediaImportTarget: Equatable {
+    case video
+    case photo
 
-    var id: String { rawValue }
-
-    var title: String {
+    var localMediaKind: LocalMediaKind {
         switch self {
-        case .videos: "视频"
-        case .photos: "图片"
+        case .video: .video
+        case .photo: .image
+        }
+    }
+
+    var photosFilter: PHPickerFilter {
+        switch self {
+        case .video: .videos
+        case .photo: .images
+        }
+    }
+
+    var allowedFileTypes: [UTType] {
+        switch self {
+        case .video: [.movie, .video, .audio, .item]
+        case .photo: [.image]
         }
     }
 }
 
-private struct PhotoMediaTransferable: Transferable {
-    let tempURL: URL
-
-    static var transferRepresentation: some TransferRepresentation {
-        FileRepresentation(contentType: .movie) { item in
-            SentTransferredFile(item.tempURL)
-        } importing: { received in
-            try Self.stage(received.file, fallbackExtension: "mov")
-        }
-        FileRepresentation(contentType: .image) { item in
-            SentTransferredFile(item.tempURL)
-        } importing: { received in
-            try Self.stage(received.file, fallbackExtension: "jpg")
-        }
-    }
-
-    private static func stage(_ source: URL, fallbackExtension: String) throws -> PhotoMediaTransferable {
+private enum PhotoTransferStaging {
+    static func stage(_ source: URL, fallbackExtension: String) throws -> URL {
         let ext = source.pathExtension.isEmpty ? fallbackExtension : source.pathExtension
         let dest = FileManager.default.temporaryDirectory
             .appendingPathComponent("khua-import-\(UUID().uuidString).\(ext)")
@@ -42,7 +39,31 @@ private struct PhotoMediaTransferable: Transferable {
             try FileManager.default.removeItem(at: dest)
         }
         try FileManager.default.copyItem(at: source, to: dest)
-        return Self(tempURL: dest)
+        return dest
+    }
+}
+
+private struct PhotoVideoTransferable: Transferable {
+    let tempURL: URL
+
+    static var transferRepresentation: some TransferRepresentation {
+        FileRepresentation(contentType: .movie) { item in
+            SentTransferredFile(item.tempURL)
+        } importing: { received in
+            Self(tempURL: try PhotoTransferStaging.stage(received.file, fallbackExtension: "mov"))
+        }
+    }
+}
+
+private struct PhotoImageTransferable: Transferable {
+    let tempURL: URL
+
+    static var transferRepresentation: some TransferRepresentation {
+        FileRepresentation(contentType: .image) { item in
+            SentTransferredFile(item.tempURL)
+        } importing: { received in
+            Self(tempURL: try PhotoTransferStaging.stage(received.file, fallbackExtension: "jpg"))
+        }
     }
 }
 
@@ -55,7 +76,9 @@ struct RootBrowserView: View {
 
     @State private var bonjourBrowser = SmbBonjourBrowser()
     @State private var showFileImporter = false
+    @State private var fileImportTarget: MediaImportTarget = .video
     @State private var showPhotosPicker = false
+    @State private var photosImportTarget: MediaImportTarget = .video
     @State private var selectedPhotoItem: PhotosPickerItem?
     @State private var pendingDeletePhotoAssetID: String?
     @State private var showUSBTransferSheet = false
@@ -64,15 +87,19 @@ struct RootBrowserView: View {
     @State private var prefilledName = ""
     @State private var showDirectURLSheet = false
     @State private var importError: String?
-    @State private var localSection: LocalSection = .videos
     @State private var photoGallery: PhotoGallerySelection?
 
     var body: some View {
         ZStack {
             TabView {
-                localTab
+                videosTab
                     .tabItem {
-                        Label("Local", systemImage: "film.stack")
+                        Label("Videos", systemImage: "film.stack")
+                    }
+
+                photosTab
+                    .tabItem {
+                        Label("Photos", systemImage: "photo.on.rectangle.angled")
                     }
 
                 serversTab
@@ -87,28 +114,29 @@ struct RootBrowserView: View {
                     showUSBTransferSheet = true
                 }
                 .tabItem {
-                    Label("设置", systemImage: "gearshape")
+                    Label("Settings", systemImage: "gearshape")
                 }
             }
             .allowsHitTesting(photoGallery == nil)
             .accessibilityHidden(photoGallery != nil)
             .fileImporter(
                 isPresented: $showFileImporter,
-                allowedContentTypes: [.movie, .video, .audio, .item],
+                allowedContentTypes: fileImportTarget.allowedFileTypes,
                 allowsMultipleSelection: true
             ) { result in
-                handleFileImportResult(result)
+                handleFileImportResult(result, target: fileImportTarget)
             }
             .photosPicker(
                 isPresented: $showPhotosPicker,
                 selection: $selectedPhotoItem,
-                matching: photosPickerFilter,
+                matching: photosImportTarget.photosFilter,
                 photoLibrary: .shared()
             )
             .onChange(of: selectedPhotoItem) { _, newItem in
                 guard let newItem else { return }
+                let target = photosImportTarget
                 Task {
-                    await importFromPhotos(newItem)
+                    await importFromPhotos(newItem, target: target)
                 }
             }
             .sheet(isPresented: $showConnectSheet) {
@@ -189,74 +217,84 @@ struct RootBrowserView: View {
         .statusBarHidden(photoGallery != nil)
     }
 
-    private var photosPickerFilter: PHPickerFilter {
-        localSection == .photos ? .images : .videos
+    private func presentPhotosPicker(for target: MediaImportTarget) {
+        photosImportTarget = target
+        showPhotosPicker = true
     }
 
-    private var localTab: some View {
-        NavigationStack {
-            VStack(spacing: 0) {
-                Picker("本地分类", selection: $localSection) {
-                    ForEach(LocalSection.allCases) { section in
-                        Text(section.title).tag(section)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .padding(.horizontal, 16)
-                .padding(.top, 4)
-                .padding(.bottom, 8)
-                .accessibilityLabel("本地分类")
+    private func presentFileImporter(for target: MediaImportTarget) {
+        fileImportTarget = target
+        showFileImporter = true
+    }
 
-                switch localSection {
-                case .videos:
-                    videosList
-                case .photos:
-                    LocalPhotosTab(
-                        libraryStore: libraryStore,
-                        onImportFromPhotos: { showPhotosPicker = true },
-                        onImportFromFiles: { showFileImporter = true },
-                        onOpenGallery: { selection in
-                            withAnimation(.easeInOut(duration: 0.2)) {
-                                photoGallery = selection
-                            }
-                        }
-                    )
-                }
-            }
-            .background(Color(.systemGroupedBackground))
-            .navigationTitle("Local")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItemGroup(placement: .topBarTrailing) {
-                    if localSection == .videos {
+    private var videosTab: some View {
+        NavigationStack {
+            videosList
+                .navigationTitle("Videos")
+                .toolbar {
+                    ToolbarItemGroup(placement: .topBarTrailing) {
                         Button {
                             showDirectURLSheet = true
                         } label: {
                             Image(systemName: "link")
                         }
                         .accessibilityLabel("Open URL")
-                    }
 
+                        Menu {
+                            Button {
+                                presentPhotosPicker(for: .video)
+                            } label: {
+                                Label("从相册导入视频", systemImage: "photo.on.rectangle")
+                            }
+                            Button {
+                                presentFileImporter(for: .video)
+                            } label: {
+                                Label("从文件导入视频", systemImage: "folder")
+                            }
+                            Button {
+                                showUSBTransferSheet = true
+                            } label: {
+                                Label("从 Mac 数据线导入", systemImage: "cable.connector")
+                            }
+                        } label: {
+                            Image(systemName: "plus")
+                        }
+                        .accessibilityLabel("Import Videos")
+                    }
+                }
+        }
+    }
+
+    private var photosTab: some View {
+        NavigationStack {
+            LocalPhotosTab(
+                libraryStore: libraryStore,
+                onImportFromPhotos: { presentPhotosPicker(for: .photo) },
+                onImportFromFiles: { presentFileImporter(for: .photo) },
+                onOpenGallery: { selection in
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        photoGallery = selection
+                    }
+                }
+            )
+            .navigationTitle("Photos")
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
                     Menu {
                         Button {
-                            showPhotosPicker = true
+                            presentPhotosPicker(for: .photo)
                         } label: {
-                            Label("从相册导入", systemImage: "photo.on.rectangle")
+                            Label("从相册导入图片", systemImage: "photo.on.rectangle")
                         }
                         Button {
-                            showFileImporter = true
+                            presentFileImporter(for: .photo)
                         } label: {
-                            Label("从文件导入", systemImage: "folder")
-                        }
-                        Button {
-                            showUSBTransferSheet = true
-                        } label: {
-                            Label("从 Mac 数据线导入", systemImage: "cable.connector")
+                            Label("从文件导入图片", systemImage: "folder")
                         }
                     } label: {
                         Image(systemName: "plus")
                     }
-                    .accessibilityLabel("Import Media")
+                    .accessibilityLabel("Import Photos")
                 }
             }
         }
@@ -421,12 +459,12 @@ struct RootBrowserView: View {
         }
     }
 
-    private func handleFileImportResult(_ result: Result<[URL], any Error>) {
+    private func handleFileImportResult(_ result: Result<[URL], any Error>, target: MediaImportTarget) {
         switch result {
         case .success(let urls):
             for url in urls {
                 do {
-                    _ = try libraryStore.importCopy(from: url)
+                    _ = try libraryStore.importCopy(from: url, expectedKind: target.localMediaKind)
                 } catch {
                     importError = error.localizedDescription
                     break
@@ -437,15 +475,23 @@ struct RootBrowserView: View {
         }
     }
 
-    private func importFromPhotos(_ item: PhotosPickerItem) async {
+    private func importFromPhotos(_ item: PhotosPickerItem, target: MediaImportTarget) async {
         let assetID = item.itemIdentifier
         defer { selectedPhotoItem = nil }
         do {
-            guard let transferred = try await item.loadTransferable(type: PhotoMediaTransferable.self) else {
+            let tempURL: URL?
+            switch target {
+            case .video:
+                tempURL = try await item.loadTransferable(type: PhotoVideoTransferable.self)?.tempURL
+            case .photo:
+                tempURL = try await item.loadTransferable(type: PhotoImageTransferable.self)?.tempURL
+            }
+            guard let tempURL else {
+                importError = "无法读取所选媒体文件。"
                 return
             }
-            defer { try? FileManager.default.removeItem(at: transferred.tempURL) }
-            _ = try libraryStore.ingestMove(from: transferred.tempURL)
+            defer { try? FileManager.default.removeItem(at: tempURL) }
+            _ = try libraryStore.ingestMove(from: tempURL, expectedKind: target.localMediaKind)
             if let assetID {
                 pendingDeletePhotoAssetID = assetID
             }
