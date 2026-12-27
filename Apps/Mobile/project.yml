@@ -62,8 +62,6 @@ targets:
       - path: Resources/Licenses
         type: folder
         buildPhase: resources
-      - path: ../../LICENSE
-        buildPhase: resources
       - path: ../../THIRD_PARTY_NOTICES.md
         buildPhase: resources
     dependencies:
