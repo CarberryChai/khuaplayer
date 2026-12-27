@@ -54,9 +54,8 @@ struct PhotoZoomView: UIViewRepresentable {
             scrollView.delegate = coordinator
         }
 
-        if isActive {
-            coordinator.layoutIfNeeded(for: scrollView)
-        } else {
+        coordinator.layoutIfNeeded(for: scrollView)
+        if !isActive {
             coordinator.resetZoomIfNeeded(for: scrollView)
         }
     }
@@ -84,7 +83,11 @@ struct PhotoZoomView: UIViewRepresentable {
             let imageChanged = scrollView.zoomImageView?.image !== image
             let needsConfiguration = !isConfigured || imageChanged
             let boundsChanged = boundsSize != lastBoundsSize
-            guard needsConfiguration || boundsChanged else { return }
+            scrollView.zoomImageView?.accessibilityLabel = imageAccessibilityLabel
+            guard needsConfiguration || boundsChanged else {
+                updatePanState(for: scrollView)
+                return
+            }
 
             let minScale = min(boundsSize.width / imageSize.width, boundsSize.height / imageSize.height)
             let fillScale = max(boundsSize.width / imageSize.width, boundsSize.height / imageSize.height)
@@ -132,7 +135,7 @@ struct PhotoZoomView: UIViewRepresentable {
         func resetZoomIfNeeded(for scrollView: PhotoZoomScrollView) {
             scrollView.panGestureRecognizer.isEnabled = false
             guard isConfigured else { return }
-            if scrollView.zoomScale > scrollView.minimumZoomScale + 0.01 {
+            if isZoomedScale(for: scrollView) {
                 isLayingOut = true
                 scrollView.setZoomScale(scrollView.minimumZoomScale, animated: false)
                 isLayingOut = false
@@ -141,6 +144,11 @@ struct PhotoZoomView: UIViewRepresentable {
             if isZoomed {
                 setZoomed(false)
             }
+        }
+
+        private func isZoomedScale(for scrollView: UIScrollView) -> Bool {
+            scrollView.minimumZoomScale > 0 &&
+                scrollView.zoomScale > scrollView.minimumZoomScale * 1.01
         }
 
         private func centerContent(in scrollView: UIScrollView) {
@@ -177,9 +185,10 @@ struct PhotoZoomView: UIViewRepresentable {
 
         private func updatePanState(for scrollView: UIScrollView) {
             guard scrollView.minimumZoomScale > 0 else { return }
-            let zoomed = scrollView.zoomScale > scrollView.minimumZoomScale + 0.01
-            if scrollView.panGestureRecognizer.isEnabled != zoomed {
-                scrollView.panGestureRecognizer.isEnabled = zoomed
+            let zoomed = isZoomedScale(for: scrollView)
+            let shouldEnablePan = isActive && zoomed
+            if scrollView.panGestureRecognizer.isEnabled != shouldEnablePan {
+                scrollView.panGestureRecognizer.isEnabled = shouldEnablePan
             }
             setZoomed(zoomed)
         }
@@ -188,7 +197,8 @@ struct PhotoZoomView: UIViewRepresentable {
             guard zoomed != isZoomed else { return }
             isZoomed = zoomed
             Task { @MainActor [weak self] in
-                self?.onZoomChanged?(zoomed)
+                guard let self else { return }
+                self.onZoomChanged?(self.isZoomed)
             }
         }
 
@@ -214,7 +224,7 @@ struct PhotoZoomView: UIViewRepresentable {
             else { return }
 
             let minScale = scrollView.minimumZoomScale
-            if scrollView.zoomScale > minScale + 0.01 {
+            if isZoomedScale(for: scrollView) {
                 scrollView.setZoomScale(minScale, animated: true)
                 return
             }
@@ -227,7 +237,11 @@ struct PhotoZoomView: UIViewRepresentable {
             let targetScale = min(scrollView.maximumZoomScale, max(minScale * 2.5, fillScale))
             guard targetScale > minScale else { return }
 
-            let tapPoint = recognizer.location(in: imageView)
+            let rawTap = recognizer.location(in: imageView)
+            let tapPoint = CGPoint(
+                x: min(max(rawTap.x, 0), image.size.width),
+                y: min(max(rawTap.y, 0), image.size.height)
+            )
             let rectSize = CGSize(width: bounds.width / targetScale, height: bounds.height / targetScale)
             let rect = CGRect(
                 x: tapPoint.x - rectSize.width / 2,

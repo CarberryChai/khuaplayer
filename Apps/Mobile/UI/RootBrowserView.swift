@@ -169,9 +169,17 @@ struct RootBrowserView: View {
             }
 
             if let gallery = photoGallery {
-                PhotoGalleryView(selection: gallery) {
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        photoGallery = nil
+                PhotoGalleryView(selection: gallery) { animated in
+                    if animated {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            photoGallery = nil
+                        }
+                    } else {
+                        var transaction = Transaction()
+                        transaction.disablesAnimations = true
+                        withTransaction(transaction) {
+                            photoGallery = nil
+                        }
                     }
                 }
                 .transition(.opacity)

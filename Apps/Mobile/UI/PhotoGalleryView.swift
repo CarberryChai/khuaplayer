@@ -9,7 +9,7 @@ struct PhotoGallerySelection: Identifiable {
 
 struct PhotoGalleryView: View {
     let selection: PhotoGallerySelection
-    let onDismiss: () -> Void
+    let onDismiss: (_ animated: Bool) -> Void
 
     @State private var currentItemID: URL?
     @State private var showChrome = true
@@ -18,7 +18,7 @@ struct PhotoGalleryView: View {
     @State private var isDismissing = false
     @State private var dragOffset: CGFloat = 0
 
-    init(selection: PhotoGallerySelection, onDismiss: @escaping () -> Void) {
+    init(selection: PhotoGallerySelection, onDismiss: @escaping (_ animated: Bool) -> Void) {
         self.selection = selection
         self.onDismiss = onDismiss
         let fallbackIndex = min(max(selection.initialIndex, 0), max(selection.items.count - 1, 0))
@@ -78,6 +78,9 @@ struct PhotoGalleryView: View {
             .onChange(of: currentItemID) { _, _ in
                 isCurrentPageZoomed = false
             }
+            .accessibilityAction(.escape) {
+                onDismiss(true)
+            }
         }
     }
 
@@ -116,7 +119,7 @@ struct PhotoGalleryView: View {
     private var topChrome: some View {
         HStack(spacing: 12) {
             Button {
-                onDismiss()
+                onDismiss(true)
             } label: {
                 Image(systemName: "xmark")
                     .font(.subheadline.weight(.bold))
@@ -182,14 +185,14 @@ struct PhotoGalleryView: View {
         let projected = translation.y + velocity.y * 0.22
         let threshold = max(110, fullHeight * 0.16)
 
-        if translation.y > threshold || projected > threshold {
+        let shouldDismiss = projected > threshold || (velocity.y >= 0 && translation.y > threshold)
+
+        if shouldDismiss {
             isDismissing = true
             withAnimation(.easeIn(duration: 0.2)) {
                 dragOffset = fullHeight
-            }
-            Task { @MainActor in
-                try? await Task.sleep(for: .milliseconds(200))
-                onDismiss()
+            } completion: {
+                onDismiss(false)
             }
         } else {
             withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
@@ -221,7 +224,18 @@ private struct PhotoDismissPanGesture: UIGestureRecognizerRepresentable {
             _ gestureRecognizer: UIGestureRecognizer,
             shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
         ) -> Bool {
-            true
+            false
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            guard isEnabled,
+                  let otherPan = otherGestureRecognizer as? UIPanGestureRecognizer,
+                  otherPan !== gestureRecognizer
+            else { return false }
+            return true
         }
     }
 
@@ -260,6 +274,11 @@ private struct PhotoDismissPanGesture: UIGestureRecognizerRepresentable {
             break
         }
     }
+}
+
+private struct PageLoadKey: Equatable {
+    let id: URL
+    let isNearActive: Bool
 }
 
 private struct PhotoPageView: View {
@@ -307,7 +326,6 @@ private struct PhotoPageView: View {
                         .tint(.white)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(Color.black)
                 .contentShape(Rectangle())
                 .onTapGesture {
                     onSingleTap()
@@ -315,7 +333,7 @@ private struct PhotoPageView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .task(id: "\(item.id.absoluteString)|\(isNearActive)") {
+        .task(id: PageLoadKey(id: item.id, isNearActive: isNearActive)) {
             if isNearActive {
                 await loadFullImage()
             } else {
