@@ -18,8 +18,7 @@ struct LocalPhotosTab: View {
                 LazyVGrid(columns: columns, spacing: 2) {
                     ForEach(photos) { item in
                         Button {
-                            let initialIndex = photos.firstIndex(where: { $0.id == item.id }) ?? 0
-                            onOpenGallery(PhotoGallerySelection(items: photos, initialIndex: initialIndex))
+                            openGallery(startingAt: item, from: photos)
                         } label: {
                             LocalPhotoCell(item: item)
                         }
@@ -38,8 +37,20 @@ struct LocalPhotosTab: View {
         }
         .background(Color(.systemGroupedBackground))
         .refreshable {
-            libraryStore.refresh()
+            await libraryStore.refreshInBackground()
         }
+    }
+
+    private func openGallery(startingAt item: LocalMediaItem, from photos: [LocalMediaItem]) {
+        let existing = photos.filter { FileManager.default.fileExists(atPath: $0.url.path) }
+        guard !existing.isEmpty else {
+            Task {
+                await libraryStore.refreshInBackground()
+            }
+            return
+        }
+        let initialIndex = existing.firstIndex(where: { $0.id == item.id }) ?? 0
+        onOpenGallery(PhotoGallerySelection(items: existing, initialIndex: initialIndex))
     }
 
     private var emptyState: some View {
@@ -65,6 +76,12 @@ struct LocalPhotosTab: View {
     }
 }
 
+private struct PhotoCellLoadKey: Hashable {
+    let id: URL
+    let size: Int64
+    let modifiedDate: Date?
+}
+
 private struct LocalPhotoCell: View {
     let item: LocalMediaItem
     @State private var thumbnail: UIImage?
@@ -73,6 +90,10 @@ private struct LocalPhotoCell: View {
     init(item: LocalMediaItem) {
         self.item = item
         _thumbnail = State(initialValue: LocalImageLoader.cachedThumbnail(for: item.url))
+    }
+
+    private var loadKey: PhotoCellLoadKey {
+        PhotoCellLoadKey(id: item.id, size: item.size, modifiedDate: item.modifiedDate)
     }
 
     var body: some View {
@@ -93,7 +114,7 @@ private struct LocalPhotoCell: View {
             }
             .clipped()
             .contentShape(Rectangle())
-            .task(id: item.id) {
+            .task(id: loadKey) {
                 await loadThumbnail()
             }
             .accessibilityHidden(true)

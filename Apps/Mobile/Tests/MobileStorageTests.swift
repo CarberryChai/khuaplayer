@@ -113,7 +113,7 @@ final class MobileStorageTests: XCTestCase {
         XCTAssertTrue(stagingContents.isEmpty)
 
         let externalURL = rootDir.appendingPathComponent("imported.mov")
-        try Data(repeating: 0x2A, count: 4096).write(to: externalURL)
+        try MediaTestFixtures.minimalISOMediaData(size: 4096, fill: 0x2A).write(to: externalURL)
         let moved = try lib.ingestMove(from: externalURL)
         XCTAssertEqual(moved.name, "imported.mov")
         XCTAssertFalse(FileManager.default.fileExists(atPath: externalURL.path))
@@ -166,32 +166,32 @@ final class MobileStorageTests: XCTestCase {
         XCTAssertEqual(lib.storageFootprint.totalLogicalBytes, 10 + 12 + 20 + 21 + 15 + 18)
         XCTAssertGreaterThan(lib.storageFootprint.totalAllocatedBytes, 0)
 
-        let externalPhoto = rootDir.appendingPathComponent("moved.HEIC")
-        try Data(repeating: 0x11, count: 30).write(to: externalPhoto)
+        let externalPhoto = rootDir.appendingPathComponent("moved.PNG")
+        try MediaTestFixtures.writePNG(to: externalPhoto)
         let moved = try lib.ingestMove(from: externalPhoto)
         XCTAssertEqual(moved.kind, .image)
         XCTAssertEqual(lib.storageFootprint.videoCount, 3)
         XCTAssertEqual(lib.storageFootprint.imageCount, 4)
 
-        let externalCopy = rootDir.appendingPathComponent("copied.png")
-        try Data(repeating: 0x22, count: 40).write(to: externalCopy)
+        let externalCopy = rootDir.appendingPathComponent("copied.jpg")
+        try MediaTestFixtures.jpegData().write(to: externalCopy)
         let copied = try lib.importCopy(from: externalCopy)
         XCTAssertEqual(copied.kind, .image)
         XCTAssertEqual(lib.storageFootprint.videoCount, 3)
         XCTAssertEqual(lib.storageFootprint.imageCount, 5)
-        XCTAssertEqual(lib.storageFootprint.totalLogicalBytes, 96 + 30 + 40)
+        XCTAssertEqual(lib.storageFootprint.totalLogicalBytes, 96 + moved.size + copied.size)
 
         let jpg = try XCTUnwrap(lib.imageItems.first(where: { $0.name == "b.JPG" }))
         lib.delete(jpg)
         XCTAssertEqual(lib.storageFootprint.videoCount, 3)
         XCTAssertEqual(lib.storageFootprint.imageCount, 4)
-        XCTAssertEqual(lib.storageFootprint.totalLogicalBytes, 96 + 30 + 40 - 12)
+        XCTAssertEqual(lib.storageFootprint.totalLogicalBytes, 96 + moved.size + copied.size - 12)
 
         let video = try XCTUnwrap(lib.videoItems.first(where: { $0.name == "c.mp4" }))
         lib.delete(video)
         XCTAssertEqual(lib.storageFootprint.videoCount, 2)
         XCTAssertEqual(lib.storageFootprint.imageCount, 4)
-        XCTAssertEqual(lib.storageFootprint.totalLogicalBytes, 96 + 30 + 40 - 12 - 20)
+        XCTAssertEqual(lib.storageFootprint.totalLogicalBytes, 96 + moved.size + copied.size - 12 - 20)
         XCTAssertTrue(lib.videoItems.allSatisfy { $0.kind == .video })
         XCTAssertTrue(lib.imageItems.allSatisfy { $0.kind == .image })
     }
@@ -400,7 +400,7 @@ final class MobileStorageTests: XCTestCase {
         let port = receiver.listeningPort
         XCTAssertGreaterThan(port, 0)
 
-        let payload = Data(repeating: 0xAB, count: 128 * 1024)
+        let payload = MediaTestFixtures.minimalISOMediaData(size: 128 * 1024, fill: 0xAB)
         let responseMessage: String = try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
                 do {

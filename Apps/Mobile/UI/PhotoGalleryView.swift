@@ -7,30 +7,97 @@ struct PhotoGallerySelection: Identifiable {
     let initialIndex: Int
 }
 
+struct PhotoGalleryEntry: Identifiable, Equatable {
+    let index: Int
+    let item: LocalMediaItem
+
+    var id: URL { item.id }
+}
+
+enum PhotoGalleryMath {
+    static func clampedIndex(_ index: Int, count: Int) -> Int {
+        guard count > 0 else { return 0 }
+        return min(max(index, 0), count - 1)
+    }
+
+    static func resolvedIndex(
+        currentItemID: URL?,
+        items: [LocalMediaItem],
+        lastKnownIndex: Int
+    ) -> Int {
+        if let currentItemID, let index = items.firstIndex(where: { $0.id == currentItemID }) {
+            return index
+        }
+        return clampedIndex(lastKnownIndex, count: items.count)
+    }
+}
+
+enum PhotoDismissGesturePolicy {
+    static func shouldBegin(translation: CGPoint, velocity: CGPoint) -> Bool {
+        if translation.y > 0, translation.y >= abs(translation.x) * 1.1 {
+            return true
+        }
+        if velocity.y > 0, velocity.y > abs(velocity.x) * 1.1 {
+            return true
+        }
+        return false
+    }
+
+    static func shouldDismiss(translationY: CGFloat, velocityY: CGFloat, fullHeight: CGFloat) -> Bool {
+        let projected = translationY + velocityY * 0.22
+        let threshold = max(110, fullHeight * 0.16)
+        return projected > threshold || (velocityY >= 0 && translationY > threshold)
+    }
+}
+
+enum PhotoPageLoadPolicy {
+    static func loadsFullImage(isActive: Bool) -> Bool {
+        isActive
+    }
+
+    static func preloadsThumbnail(isNearActive: Bool) -> Bool {
+        isNearActive
+    }
+}
+
 struct PhotoGalleryView: View {
     let selection: PhotoGallerySelection
     let onDismiss: (_ animated: Bool) -> Void
 
+    private let entries: [PhotoGalleryEntry]
+
     @State private var currentItemID: URL?
+    @State private var lastKnownIndex: Int
     @State private var showChrome = true
     @State private var isCurrentPageZoomed = false
     @State private var isDraggingDismiss = false
     @State private var isDismissing = false
+    @State private var didFinishDismiss = false
     @State private var dragOffset: CGFloat = 0
 
     init(selection: PhotoGallerySelection, onDismiss: @escaping (_ animated: Bool) -> Void) {
         self.selection = selection
         self.onDismiss = onDismiss
-        let fallbackIndex = min(max(selection.initialIndex, 0), max(selection.items.count - 1, 0))
+        self.entries = selection.items.enumerated().map {
+            PhotoGalleryEntry(index: $0.offset, item: $0.element)
+        }
+        let fallbackIndex = PhotoGalleryMath.clampedIndex(selection.initialIndex, count: selection.items.count)
         let initialID = selection.items.indices.contains(fallbackIndex) ? selection.items[fallbackIndex].id : nil
         _currentItemID = State(initialValue: initialID)
+        _lastKnownIndex = State(initialValue: fallbackIndex)
     }
 
     private var currentIndex: Int {
-        if let currentItemID, let index = selection.items.firstIndex(where: { $0.id == currentItemID }) {
-            return index
-        }
-        return min(max(selection.initialIndex, 0), max(selection.items.count - 1, 0))
+        PhotoGalleryMath.resolvedIndex(
+            currentItemID: currentItemID,
+            items: selection.items,
+            lastKnownIndex: lastKnownIndex
+        )
+    }
+
+    private var activeItemID: URL? {
+        let index = currentIndex
+        return selection.items.indices.contains(index) ? selection.items[index].id : nil
     }
 
     private var currentItem: LocalMediaItem? {
@@ -75,8 +142,8 @@ struct PhotoGalleryView: View {
                 }
             }
             .frame(width: safeProxy.size.width, height: safeProxy.size.height)
-            .onChange(of: currentItemID) { _, _ in
-                isCurrentPageZoomed = false
+            .onChange(of: currentItemID) { _, newID in
+                handleCurrentItemChange(newID)
             }
             .accessibilityAction(.escape) {
                 onDismiss(true)
@@ -84,26 +151,39 @@ struct PhotoGalleryView: View {
         }
     }
 
+    private func handleCurrentItemChange(_ newID: URL?) {
+        guard let newID,
+              let index = selection.items.firstIndex(where: { $0.id == newID }),
+              index != lastKnownIndex
+        else {
+            return
+        }
+        lastKnownIndex = index
+        isCurrentPageZoomed = false
+    }
+
     private func pager(fullSize: CGSize) -> some View {
-        ScrollView(.horizontal) {
+        let activeIndex = currentIndex
+        let activeID = activeItemID
+        return ScrollView(.horizontal) {
             LazyHStack(spacing: 0) {
-                ForEach(Array(selection.items.enumerated()), id: \.element.id) { index, item in
+                ForEach(entries) { entry in
                     PhotoPageView(
-                        item: item,
-                        isActive: currentItemID == item.id,
-                        isNearActive: abs(index - currentIndex) <= 1,
+                        item: entry.item,
+                        isActive: activeID == entry.item.id,
+                        isNearActive: abs(entry.index - activeIndex) <= 1,
                         onSingleTap: {
                             withAnimation(.easeInOut(duration: 0.2)) {
                                 showChrome.toggle()
                             }
                         },
                         onZoomChanged: { zoomed in
-                            guard currentItemID == item.id else { return }
+                            guard activeID == entry.item.id else { return }
                             isCurrentPageZoomed = zoomed
                         }
                     )
                     .frame(width: fullSize.width, height: fullSize.height)
-                    .id(item.id)
+                    .id(entry.item.id)
                 }
             }
             .scrollTargetLayout()
@@ -182,17 +262,22 @@ struct PhotoGalleryView: View {
 
         let translation = recognizer.translation(in: view)
         let velocity = recognizer.velocity(in: view)
-        let projected = translation.y + velocity.y * 0.22
-        let threshold = max(110, fullHeight * 0.16)
-
-        let shouldDismiss = projected > threshold || (velocity.y >= 0 && translation.y > threshold)
-
-        if shouldDismiss {
+        if PhotoDismissGesturePolicy.shouldDismiss(
+            translationY: translation.y,
+            velocityY: velocity.y,
+            fullHeight: fullHeight
+        ) {
             isDismissing = true
+            isDraggingDismiss = false
             withAnimation(.easeIn(duration: 0.2)) {
                 dragOffset = fullHeight
             } completion: {
-                onDismiss(false)
+                finishDismiss()
+            }
+            // Fallback in case the animation completion never fires (backgrounding, reduced motion, interrupted hierarchy).
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(350))
+                finishDismiss()
             }
         } else {
             withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
@@ -200,6 +285,12 @@ struct PhotoGalleryView: View {
             }
             isDraggingDismiss = false
         }
+    }
+
+    private func finishDismiss() {
+        guard !didFinishDismiss else { return }
+        didFinishDismiss = true
+        onDismiss(false)
     }
 }
 
@@ -216,8 +307,10 @@ private struct PhotoDismissPanGesture: UIGestureRecognizerRepresentable {
 
         func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
             guard isEnabled, let pan = gestureRecognizer as? UIPanGestureRecognizer else { return false }
-            let velocity = pan.velocity(in: pan.view)
-            return velocity.y > 0 && abs(velocity.y) > abs(velocity.x) * 1.1
+            let view = pan.view
+            let translation = pan.translation(in: view)
+            let velocity = pan.velocity(in: view)
+            return PhotoDismissGesturePolicy.shouldBegin(translation: translation, velocity: velocity)
         }
 
         func gestureRecognizer(
@@ -233,7 +326,8 @@ private struct PhotoDismissPanGesture: UIGestureRecognizerRepresentable {
         ) -> Bool {
             guard isEnabled,
                   let otherPan = otherGestureRecognizer as? UIPanGestureRecognizer,
-                  otherPan !== gestureRecognizer
+                  otherPan !== gestureRecognizer,
+                  otherPan.view is UIScrollView
             else { return false }
             return true
         }
@@ -276,9 +370,16 @@ private struct PhotoDismissPanGesture: UIGestureRecognizerRepresentable {
     }
 }
 
+private struct PhotoItemVersion: Equatable {
+    let size: Int64
+    let modifiedDate: Date?
+}
+
 private struct PageLoadKey: Equatable {
     let id: URL
+    let isActive: Bool
     let isNearActive: Bool
+    let version: PhotoItemVersion
 }
 
 private struct PhotoPageView: View {
@@ -289,7 +390,12 @@ private struct PhotoPageView: View {
     let onZoomChanged: (Bool) -> Void
 
     @State private var fullImage: UIImage?
+    @State private var loadedVersion: PhotoItemVersion?
     @State private var didFail = false
+
+    private var itemVersion: PhotoItemVersion {
+        PhotoItemVersion(size: item.size, modifiedDate: item.modifiedDate)
+    }
 
     var body: some View {
         ZStack {
@@ -302,54 +408,91 @@ private struct PhotoPageView: View {
                     onZoomChanged: onZoomChanged
                 )
             } else if didFail {
-                VStack(spacing: 10) {
-                    Image(systemName: "exclamationmark.triangle")
-                        .font(.largeTitle)
-                        .foregroundStyle(.white.opacity(0.8))
-                    Text("无法载入图片")
-                        .font(.subheadline)
-                        .foregroundStyle(.white.opacity(0.8))
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .contentShape(Rectangle())
-                .onTapGesture {
-                    onSingleTap()
-                }
+                failureView
             } else {
-                ZStack {
-                    if let cached = LocalImageLoader.cachedThumbnail(for: item.url) {
-                        Image(uiImage: cached)
-                            .resizable()
-                            .scaledToFit()
-                    }
-                    ProgressView()
-                        .tint(.white)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .contentShape(Rectangle())
-                .onTapGesture {
-                    onSingleTap()
-                }
+                loadingView
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .task(id: PageLoadKey(id: item.id, isNearActive: isNearActive)) {
-            if isNearActive {
-                await loadFullImage()
+        .task(id: PageLoadKey(
+            id: item.id,
+            isActive: isActive,
+            isNearActive: isNearActive,
+            version: itemVersion
+        )) {
+            let version = itemVersion
+            if PhotoPageLoadPolicy.loadsFullImage(isActive: isActive) {
+                if loadedVersion != version {
+                    fullImage = nil
+                    loadedVersion = nil
+                }
+                await loadFullImage(version: version)
             } else {
-                fullImage = nil
+                if loadedVersion != version {
+                    fullImage = nil
+                    loadedVersion = nil
+                }
                 didFail = false
+                if PhotoPageLoadPolicy.preloadsThumbnail(isNearActive: isNearActive) {
+                    _ = await LocalImageLoader.thumbnail(for: item.url)
+                }
             }
         }
     }
 
-    private func loadFullImage() async {
-        if fullImage != nil { return }
+    private var failureView: some View {
+        VStack(spacing: 12) {
+            Image(systemName: "exclamationmark.triangle")
+                .font(.largeTitle)
+                .foregroundStyle(.white.opacity(0.8))
+            Text("无法载入图片")
+                .font(.subheadline)
+                .foregroundStyle(.white.opacity(0.8))
+            Button("重试") {
+                Task {
+                    await loadFullImage(version: itemVersion)
+                }
+            }
+            .buttonStyle(.bordered)
+            .tint(.white)
+            .accessibilityLabel("重试载入图片")
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            onSingleTap()
+        }
+        .accessibilityElement(children: .contain)
+    }
+
+    private var loadingView: some View {
+        ZStack {
+            if let cached = LocalImageLoader.cachedThumbnail(for: item.url) {
+                Image(uiImage: cached)
+                    .resizable()
+                    .scaledToFit()
+                    .accessibilityHidden(true)
+            } else {
+                ProgressView()
+                    .tint(.white)
+                    .accessibilityLabel("正在载入图片")
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            onSingleTap()
+        }
+    }
+
+    private func loadFullImage(version: PhotoItemVersion) async {
+        if fullImage != nil, loadedVersion == version { return }
         didFail = false
         let loaded = await LocalImageLoader.fullImage(for: item.url)
         guard !Task.isCancelled else { return }
         if let loaded {
             fullImage = loaded
+            loadedVersion = version
         } else {
             didFail = true
         }

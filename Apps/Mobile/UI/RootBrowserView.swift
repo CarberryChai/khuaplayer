@@ -30,41 +30,112 @@ private enum MediaImportTarget: Equatable {
     }
 }
 
-private enum PhotoTransferStaging {
-    static func stage(_ source: URL, fallbackExtension: String) throws -> URL {
-        let ext = source.pathExtension.isEmpty ? fallbackExtension : source.pathExtension
+struct StagedPhotoTransfer: Equatable {
+    let tempURL: URL
+    let preferredFilename: String
+}
+
+enum PhotoTransferStaging {
+    static func stage(_ source: URL, fallbackExtension: String) throws -> StagedPhotoTransfer {
+        let sourceExt = source.pathExtension
+        let ext = sourceExt.isEmpty ? fallbackExtension : sourceExt
+        let preferredFilename = sanitizedPreferredFilename(
+            source.lastPathComponent,
+            fallbackExtension: ext
+        )
         let dest = FileManager.default.temporaryDirectory
             .appendingPathComponent("khua-import-\(UUID().uuidString).\(ext)")
         if FileManager.default.fileExists(atPath: dest.path) {
             try FileManager.default.removeItem(at: dest)
         }
         try FileManager.default.copyItem(at: source, to: dest)
-        return dest
+        return StagedPhotoTransfer(tempURL: dest, preferredFilename: preferredFilename)
+    }
+
+    static func sanitizedPreferredFilename(_ raw: String, fallbackExtension: String) -> String {
+        var leaf = (raw as NSString).lastPathComponent
+        while leaf.hasPrefix(".") {
+            leaf.removeFirst()
+        }
+        if leaf.isEmpty || leaf == "/" {
+            leaf = "photo-\(UUID().uuidString)"
+        }
+        if (leaf as NSString).pathExtension.isEmpty {
+            leaf += ".\(fallbackExtension)"
+        }
+        return leaf
     }
 }
 
 private struct PhotoVideoTransferable: Transferable {
-    let tempURL: URL
+    let staged: StagedPhotoTransfer
 
     static var transferRepresentation: some TransferRepresentation {
         FileRepresentation(contentType: .movie) { item in
-            SentTransferredFile(item.tempURL)
+            SentTransferredFile(item.staged.tempURL)
         } importing: { received in
-            Self(tempURL: try PhotoTransferStaging.stage(received.file, fallbackExtension: "mov"))
+            Self(staged: try PhotoTransferStaging.stage(received.file, fallbackExtension: "mov"))
         }
     }
 }
 
 private struct PhotoImageTransferable: Transferable {
-    let tempURL: URL
+    let staged: StagedPhotoTransfer
 
     static var transferRepresentation: some TransferRepresentation {
         FileRepresentation(contentType: .image) { item in
-            SentTransferredFile(item.tempURL)
+            SentTransferredFile(item.staged.tempURL)
         } importing: { received in
-            Self(tempURL: try PhotoTransferStaging.stage(received.file, fallbackExtension: "jpg"))
+            Self(staged: try PhotoTransferStaging.stage(received.file, fallbackExtension: "jpg"))
         }
     }
+}
+
+struct FileImportFailure: Equatable {
+    let filename: String
+    let reason: String
+}
+
+struct FileImportOutcome: Equatable {
+    let importedNames: [String]
+    let failures: [FileImportFailure]
+
+    var summaryMessage: String? {
+        guard !failures.isEmpty else { return nil }
+        let details = failures.map { "\($0.filename)：\($0.reason)" }.joined(separator: "\n")
+        if importedNames.isEmpty {
+            return "导入失败：\n\(details)"
+        }
+        return "已导入 \(importedNames.count) 项，\(failures.count) 项失败：\n\(details)"
+    }
+}
+
+enum FileImportBatch {
+    @MainActor
+    static func importURLs(
+        _ urls: [URL],
+        expectedKind: LocalMediaKind,
+        into store: LocalLibraryStore
+    ) -> FileImportOutcome {
+        var imported: [String] = []
+        var failures: [FileImportFailure] = []
+        for url in urls {
+            do {
+                let item = try store.importCopy(from: url, expectedKind: expectedKind)
+                imported.append(item.name)
+            } catch {
+                failures.append(
+                    FileImportFailure(filename: url.lastPathComponent, reason: error.localizedDescription)
+                )
+            }
+        }
+        return FileImportOutcome(importedNames: imported, failures: failures)
+    }
+}
+
+private struct PendingPhotoImport {
+    let item: PhotosPickerItem
+    let target: MediaImportTarget
 }
 
 struct RootBrowserView: View {
@@ -80,13 +151,15 @@ struct RootBrowserView: View {
     @State private var showPhotosPicker = false
     @State private var photosImportTarget: MediaImportTarget = .video
     @State private var selectedPhotoItem: PhotosPickerItem?
-    @State private var pendingDeletePhotoAssetID: String?
+    @State private var pendingPhotoImportQueue: [PendingPhotoImport] = []
+    @State private var isImportingPhoto = false
+    @State private var pendingDeletePhotoAssetIDs: [String] = []
     @State private var showUSBTransferSheet = false
     @State private var showConnectSheet = false
     @State private var prefilledHost = ""
     @State private var prefilledName = ""
     @State private var showDirectURLSheet = false
-    @State private var importError: String?
+    @State private var errorMessage: String?
     @State private var photoGallery: PhotoGallerySelection?
 
     var body: some View {
@@ -135,9 +208,9 @@ struct RootBrowserView: View {
             .onChange(of: selectedPhotoItem) { _, newItem in
                 guard let newItem else { return }
                 let target = photosImportTarget
-                Task {
-                    await importFromPhotos(newItem, target: target)
-                }
+                selectedPhotoItem = nil
+                pendingPhotoImportQueue.append(PendingPhotoImport(item: newItem, target: target))
+                startPhotoImportQueueIfNeeded()
             }
             .sheet(isPresented: $showConnectSheet) {
                 ConnectServerSheet(
@@ -169,31 +242,34 @@ struct RootBrowserView: View {
             .alert(
                 "已导入私密库",
                 isPresented: Binding(
-                    get: { pendingDeletePhotoAssetID != nil },
-                    set: { if !$0 { pendingDeletePhotoAssetID = nil } }
+                    get: { !pendingDeletePhotoAssetIDs.isEmpty },
+                    set: { if !$0 { pendingDeletePhotoAssetIDs.removeAll() } }
                 )
             ) {
                 Button("删除原文件", role: .destructive) {
-                    if let assetID = pendingDeletePhotoAssetID {
-                        pendingDeletePhotoAssetID = nil
-                        Task {
-                            await deleteOriginalPhotoAsset(localIdentifier: assetID)
-                        }
+                    let identifiers = pendingDeletePhotoAssetIDs
+                    pendingDeletePhotoAssetIDs.removeAll()
+                    Task {
+                        await deleteOriginalPhotoAssets(localIdentifiers: identifiers)
                     }
                 }
                 Button("保留", role: .cancel) {
-                    pendingDeletePhotoAssetID = nil
+                    pendingDeletePhotoAssetIDs.removeAll()
                 }
             } message: {
-                Text("是否同时从系统「照片」中删除原文件？")
+                if pendingDeletePhotoAssetIDs.count > 1 {
+                    Text("是否同时从系统「照片」中删除这 \(pendingDeletePhotoAssetIDs.count) 个原文件？")
+                } else {
+                    Text("是否同时从系统「照片」中删除原文件？")
+                }
             }
-            .alert("Import Failed", isPresented: Binding(
-                get: { importError != nil },
-                set: { if !$0 { importError = nil } }
+            .alert("操作失败", isPresented: Binding(
+                get: { errorMessage != nil },
+                set: { if !$0 { errorMessage = nil } }
             )) {
-                Button("OK", role: .cancel) {}
+                Button("确定", role: .cancel) {}
             } message: {
-                Text(importError ?? "")
+                Text(errorMessage ?? "")
             }
 
             if let gallery = photoGallery {
@@ -209,15 +285,22 @@ struct RootBrowserView: View {
                             photoGallery = nil
                         }
                     }
+                    Task {
+                        await libraryStore.refreshInBackground()
+                    }
                 }
                 .transition(.opacity)
                 .zIndex(10)
             }
         }
         .statusBarHidden(photoGallery != nil)
+        .task {
+            await libraryStore.refreshInBackground()
+        }
     }
 
     private func presentPhotosPicker(for target: MediaImportTarget) {
+        guard !isImportingPhoto else { return }
         photosImportTarget = target
         showPhotosPicker = true
     }
@@ -225,6 +308,16 @@ struct RootBrowserView: View {
     private func presentFileImporter(for target: MediaImportTarget) {
         fileImportTarget = target
         showFileImporter = true
+    }
+
+    private func reportError(_ message: String) {
+        if let existing = errorMessage, !existing.isEmpty {
+            if !existing.contains(message) {
+                errorMessage = existing + "\n" + message
+            }
+        } else {
+            errorMessage = message
+        }
     }
 
     private var videosTab: some View {
@@ -246,6 +339,7 @@ struct RootBrowserView: View {
                             } label: {
                                 Label("从相册导入视频", systemImage: "photo.on.rectangle")
                             }
+                            .disabled(isImportingPhoto)
                             Button {
                                 presentFileImporter(for: .video)
                             } label: {
@@ -286,6 +380,7 @@ struct RootBrowserView: View {
                         } label: {
                             Label("从相册导入图片", systemImage: "photo.on.rectangle")
                         }
+                        .disabled(isImportingPhoto)
                         Button {
                             presentFileImporter(for: .photo)
                         } label: {
@@ -338,14 +433,17 @@ struct RootBrowserView: View {
                     let videos = libraryStore.videoItems
                     for idx in offsets where videos.indices.contains(idx) {
                         let item = videos[idx]
-                        progressStore.clearProgress(forLocalFilename: item.name)
-                        libraryStore.delete(item)
+                        if libraryStore.delete(item) {
+                            progressStore.clearProgress(forLocalFilename: item.name)
+                        } else {
+                            reportError(libraryStore.lastError ?? "无法删除视频。")
+                        }
                     }
                 }
             }
         }
         .refreshable {
-            libraryStore.refresh()
+            await libraryStore.refreshInBackground()
         }
     }
 
@@ -462,60 +560,89 @@ struct RootBrowserView: View {
     private func handleFileImportResult(_ result: Result<[URL], any Error>, target: MediaImportTarget) {
         switch result {
         case .success(let urls):
-            for url in urls {
-                do {
-                    _ = try libraryStore.importCopy(from: url, expectedKind: target.localMediaKind)
-                } catch {
-                    importError = error.localizedDescription
-                    break
-                }
+            let outcome = FileImportBatch.importURLs(
+                urls,
+                expectedKind: target.localMediaKind,
+                into: libraryStore
+            )
+            if let message = outcome.summaryMessage {
+                reportError(message)
             }
         case .failure(let error):
-            importError = error.localizedDescription
+            if isUserCancelled(error) { return }
+            reportError(error.localizedDescription)
         }
+    }
+
+    private func isUserCancelled(_ error: any Error) -> Bool {
+        let nsError = error as NSError
+        return nsError.domain == NSCocoaErrorDomain && nsError.code == NSUserCancelledError
+    }
+
+    private func startPhotoImportQueueIfNeeded() {
+        guard !isImportingPhoto, !pendingPhotoImportQueue.isEmpty else { return }
+        isImportingPhoto = true
+        Task { @MainActor in
+            await drainPhotoImportQueue()
+        }
+    }
+
+    private func drainPhotoImportQueue() async {
+        while !pendingPhotoImportQueue.isEmpty {
+            let job = pendingPhotoImportQueue.removeFirst()
+            await importFromPhotos(job.item, target: job.target)
+        }
+        isImportingPhoto = false
     }
 
     private func importFromPhotos(_ item: PhotosPickerItem, target: MediaImportTarget) async {
         let assetID = item.itemIdentifier
-        defer { selectedPhotoItem = nil }
         do {
-            let tempURL: URL?
+            let staged: StagedPhotoTransfer?
             switch target {
             case .video:
-                tempURL = try await item.loadTransferable(type: PhotoVideoTransferable.self)?.tempURL
+                staged = try await item.loadTransferable(type: PhotoVideoTransferable.self)?.staged
             case .photo:
-                tempURL = try await item.loadTransferable(type: PhotoImageTransferable.self)?.tempURL
+                staged = try await item.loadTransferable(type: PhotoImageTransferable.self)?.staged
             }
-            guard let tempURL else {
-                importError = "无法读取所选媒体文件。"
+            guard let staged else {
+                reportError("无法读取所选媒体文件。")
                 return
             }
-            defer { try? FileManager.default.removeItem(at: tempURL) }
-            _ = try libraryStore.ingestMove(from: tempURL, expectedKind: target.localMediaKind)
-            if let assetID {
-                pendingDeletePhotoAssetID = assetID
+            defer { try? FileManager.default.removeItem(at: staged.tempURL) }
+            _ = try libraryStore.ingestMove(
+                from: staged.tempURL,
+                preferredFilename: staged.preferredFilename,
+                expectedKind: target.localMediaKind
+            )
+            if let assetID, !pendingDeletePhotoAssetIDs.contains(assetID) {
+                pendingDeletePhotoAssetIDs.append(assetID)
             }
         } catch {
-            importError = error.localizedDescription
+            reportError(error.localizedDescription)
         }
     }
 
-    private func deleteOriginalPhotoAsset(localIdentifier: String) async {
+    private func deleteOriginalPhotoAssets(localIdentifiers: [String]) async {
+        guard !localIdentifiers.isEmpty else { return }
         let status = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
         guard status == .authorized || status == .limited else {
-            importError = "未获得「照片」删除权限，原文件仍保留在系统相册中。"
+            reportError("未获得「照片」删除权限，原文件仍保留在系统相册中。")
             return
         }
 
-        let assets = PHAsset.fetchAssets(withLocalIdentifiers: [localIdentifier], options: nil)
-        guard assets.count > 0 else { return }
+        let assets = PHAsset.fetchAssets(withLocalIdentifiers: localIdentifiers, options: nil)
+        guard assets.count > 0 else {
+            reportError("未能在系统相册中找到原文件，可能已被删除或不在当前授权范围内。")
+            return
+        }
 
         do {
             try await PHPhotoLibrary.shared().performChanges {
                 PHAssetChangeRequest.deleteAssets(assets)
             }
         } catch {
-            importError = error.localizedDescription
+            reportError(error.localizedDescription)
         }
     }
 }

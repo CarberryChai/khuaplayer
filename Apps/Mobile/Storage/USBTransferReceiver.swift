@@ -214,7 +214,7 @@ final class USBTransferReceiver {
         }
 
         let safeName = sanitizedLeafFilename(rawName)
-        let partURL = stagingURL.appendingPathComponent("\(UUID().uuidString)-\(safeName).part")
+        let partURL = stagingURL.appendingPathComponent("\(UUID().uuidString)-\(safeName)")
 
         guard FileManager.default.createFile(
             atPath: partURL.path,

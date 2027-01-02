@@ -1,6 +1,18 @@
 import SwiftUI
 import UIKit
 
+enum PhotoZoomMath {
+    static func doubleTapTargetScale(
+        minScale: CGFloat,
+        fillScale: CGFloat,
+        maximumZoomScale: CGFloat
+    ) -> CGFloat {
+        let cappedFill = min(fillScale, minScale * 4)
+        let desired = max(minScale * 2.5, cappedFill)
+        return min(maximumZoomScale, max(minScale, desired))
+    }
+}
+
 struct PhotoZoomView: UIViewRepresentable {
     let image: UIImage
     let accessibilityLabel: String
@@ -9,7 +21,7 @@ struct PhotoZoomView: UIViewRepresentable {
     let onZoomChanged: (Bool) -> Void
 
     func makeCoordinator() -> Coordinator {
-        Coordinator()
+        Coordinator(isActive: isActive)
     }
 
     func makeUIView(context: Context) -> PhotoZoomScrollView {
@@ -44,6 +56,7 @@ struct PhotoZoomView: UIViewRepresentable {
 
     func updateUIView(_ scrollView: PhotoZoomScrollView, context: Context) {
         let coordinator = context.coordinator
+        let wasActive = coordinator.isActive
         coordinator.image = image
         coordinator.imageAccessibilityLabel = accessibilityLabel
         coordinator.onSingleTap = onSingleTap
@@ -55,7 +68,7 @@ struct PhotoZoomView: UIViewRepresentable {
         }
 
         coordinator.layoutIfNeeded(for: scrollView)
-        if !isActive {
+        if wasActive && !isActive {
             coordinator.resetZoomIfNeeded(for: scrollView)
         }
     }
@@ -64,7 +77,7 @@ struct PhotoZoomView: UIViewRepresentable {
     final class Coordinator: NSObject, UIScrollViewDelegate {
         var image: UIImage?
         var imageAccessibilityLabel: String = ""
-        var isActive: Bool = true
+        var isActive: Bool
         var onSingleTap: (() -> Void)?
         var onZoomChanged: ((Bool) -> Void)?
 
@@ -72,6 +85,11 @@ struct PhotoZoomView: UIViewRepresentable {
         private var isConfigured = false
         private var isLayingOut = false
         private var lastBoundsSize: CGSize = .zero
+
+        init(isActive: Bool) {
+            self.isActive = isActive
+            super.init()
+        }
 
         func layoutIfNeeded(for scrollView: PhotoZoomScrollView) {
             guard !isLayingOut, let image else { return }
@@ -85,7 +103,7 @@ struct PhotoZoomView: UIViewRepresentable {
             let boundsChanged = boundsSize != lastBoundsSize
             scrollView.zoomImageView?.accessibilityLabel = imageAccessibilityLabel
             guard needsConfiguration || boundsChanged else {
-                updatePanState(for: scrollView)
+                updatePanState(for: scrollView, notifyImmediately: false)
                 return
             }
 
@@ -129,7 +147,7 @@ struct PhotoZoomView: UIViewRepresentable {
             isConfigured = true
 
             centerContent(in: scrollView)
-            updatePanState(for: scrollView)
+            updatePanState(for: scrollView, notifyImmediately: false)
         }
 
         func resetZoomIfNeeded(for scrollView: PhotoZoomScrollView) {
@@ -142,7 +160,7 @@ struct PhotoZoomView: UIViewRepresentable {
                 centerContent(in: scrollView)
             }
             if isZoomed {
-                setZoomed(false)
+                setZoomed(false, notifyImmediately: false)
             }
         }
 
@@ -183,22 +201,26 @@ struct PhotoZoomView: UIViewRepresentable {
             }
         }
 
-        private func updatePanState(for scrollView: UIScrollView) {
+        private func updatePanState(for scrollView: PhotoZoomScrollView, notifyImmediately: Bool) {
             guard scrollView.minimumZoomScale > 0 else { return }
             let zoomed = isZoomedScale(for: scrollView)
             let shouldEnablePan = isActive && zoomed
             if scrollView.panGestureRecognizer.isEnabled != shouldEnablePan {
                 scrollView.panGestureRecognizer.isEnabled = shouldEnablePan
             }
-            setZoomed(zoomed)
+            setZoomed(zoomed, notifyImmediately: notifyImmediately)
         }
 
-        private func setZoomed(_ zoomed: Bool) {
+        private func setZoomed(_ zoomed: Bool, notifyImmediately: Bool) {
             guard zoomed != isZoomed else { return }
             isZoomed = zoomed
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.onZoomChanged?(self.isZoomed)
+            if notifyImmediately {
+                onZoomChanged?(zoomed)
+            } else {
+                Task { @MainActor [weak self] in
+                    guard let self, self.isZoomed == zoomed else { return }
+                    self.onZoomChanged?(zoomed)
+                }
             }
         }
 
@@ -207,9 +229,9 @@ struct PhotoZoomView: UIViewRepresentable {
         }
 
         func scrollViewDidZoom(_ scrollView: UIScrollView) {
-            guard !isLayingOut else { return }
+            guard !isLayingOut, let scrollView = scrollView as? PhotoZoomScrollView else { return }
             centerContent(in: scrollView)
-            updatePanState(for: scrollView)
+            updatePanState(for: scrollView, notifyImmediately: true)
         }
 
         @objc func handleSingleTap(_ recognizer: UITapGestureRecognizer) {
@@ -234,7 +256,11 @@ struct PhotoZoomView: UIViewRepresentable {
                 return
             }
             let fillScale = max(bounds.width / image.size.width, bounds.height / image.size.height)
-            let targetScale = min(scrollView.maximumZoomScale, max(minScale * 2.5, fillScale))
+            let targetScale = PhotoZoomMath.doubleTapTargetScale(
+                minScale: minScale,
+                fillScale: fillScale,
+                maximumZoomScale: scrollView.maximumZoomScale
+            )
             guard targetScale > minScale else { return }
 
             let rawTap = recognizer.location(in: imageView)

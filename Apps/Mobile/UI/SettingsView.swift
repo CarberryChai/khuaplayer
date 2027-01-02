@@ -81,9 +81,11 @@ struct SettingsView: View {
                     Text("通过 USB 数据线直连 Mac 传输视频，传输过程不经过 iCloud 或「文件」App。")
                 }
             }
-            .navigationTitle("设置")
+            .navigationTitle("Settings")
             .onAppear {
-                libraryStore.refresh()
+                Task {
+                    await libraryStore.refreshInBackground()
+                }
             }
         }
     }
